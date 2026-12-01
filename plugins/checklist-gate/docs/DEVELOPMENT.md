@@ -97,7 +97,7 @@ gate_check.py が検出 → deny-first チェック → 未消費の ack が無�
 - **scripts/validate_policy.py**: policy.json の検証 CLI。apply-config が書き込む前に使う
 - **lib/policy.py**: policy.json の読み込み・検証・既定値の補完。検証規則の正。gate_check.py・session_init.py・validate_policy.py が使う
 - **lib/shell_parse.py**: Bash コマンド行を単純コマンドに分ける字句解析器（引用符・置換・ヒアドキュメント・包みの解釈）
-- **lib/prompt_text.py**: 記録された発話から、IDE・貼り付け・システムの通知のブロックを取り除き、ユーザーが書いた部分を取り出す
+- **lib/prompt_text.py**: 記録された発話から、IDE・貼り付け・別のセッションからのメッセージ・システムの通知のブロックを取り除き、ユーザーが書いた部分を取り出す
 - **gate-ack / gate-toggle コマンド**: Claude が Bash で実行するコマンド。gate_check.py が PreToolUse フックで検出して内部で処理し、ack の記録と off は confirm_run.py が実行後に確定する（外部バイナリは実行されない）
 - **State (state.py)**: SQLite を用いたデータの永続化（DAO 層）
 - **policy.json**: ゲートルール・ack 項目の宣言的定義。`block: true` ＋ `message` で絶対に止めるゲートを、block でない `require: []` ＋ `message` で天の声ゲートを定義する。書式は `lib/policy.py` が検証する
@@ -321,7 +321,7 @@ gate-ack 実行時に gate_check.py が以下の順序で検証する:
 
 ### キーワード評価の流れ
 
-発話は、IDE の情報・貼り付けたテキスト・システムの通知のブロックを取り除き、ユーザーが書いた部分だけを対象にする（lib/prompt_text.py の `authored_text`）。
+発話は、IDE の情報・貼り付けたテキスト・別のセッションからのメッセージ・システムの通知のブロックを取り除き、ユーザーが書いた部分だけを対象にする（lib/prompt_text.py の `authored_text`）。別のセッションからのメッセージは受け取った側で発話として届くが、ユーザーが打ったものではないので根拠にしない。
 
 - match 判定・肯定応答チェック: 英字の大小を区別しない。英数字で始まる・終わるキーワードは単語として照合し、前後に英数字・`_`・`-` が続く場合は一致としない（`web_push` は `push` に、`look` は `ok` に一致しない）
 - except 判定: 空白を除去し英字を小文字に変換したうえで、部分一致で照合する
@@ -423,9 +423,9 @@ ack の消費は、全ゲートの判定が終わってから、1 つの書き�
 | test_deny_message.py | deny のメッセージの節が、不足項目の種類で出し分けられること |
 | test_session_init.py | データディレクトリの作成、policy.json の状態の知らせ、掃除（最終使用時刻と孤立した行）、開始の理由による session ack と deny の取り消しと知らせ、取り消しの後にゲートが再び止めること |
 | test_prompt_store.py | システムの通知だけの発話を記録しないこと、閉じていないタグを含むユーザーの発話が記録されること、最終使用時刻の更新 |
-| test_gate_commands.py | gate-ack・gate-toggle の拒否と受理（deny-first、最低文字数、発話の範囲、未知のオプション、`--affirm`）をフックを通して確かめる |
+| test_gate_commands.py | gate-ack・gate-toggle の拒否と受理（deny-first、最低文字数、発話の範囲、別のセッションからのメッセージ、未知のオプション、`--affirm`）をフックを通して確かめる |
 | test_gate_check_affirm.py | `--affirm` のロジックと、キーワードの照合（単語・正規化・IDE や貼り付けのブロックの除外） |
-| test_auto_authorize.py | 自動通過の各条件（否定を含む）と、フックを通した自動通過 |
+| test_auto_authorize.py | 自動通過の各条件（否定・別のセッションからのメッセージを含む）と、フックを通した自動通過 |
 | test_block_gate.py | 絶対に止めるゲートが、ack・トグル・DB の異常にかかわらず止めること、引用符の中や別のコマンドには反応しないこと、gate-toggle の off の拒否と list の表示 |
 | test_confirm_run.py | 緩める書き込み（ack・off・前提ゲートの通過）が PostToolUse の後にだけ効くこと、別の呼び出し・別のセッションの PostToolUse では確定しないこと、二重に確定しないこと、確定の時点で記録できなかった ack の知らせ、`tool_use_id` の無い入力、DB の異常 |
 | test_hook_safety.py | 書き換え後のコマンドが入力や policy の文字列を展開しないこと（実際に bash で実行して確かめる）、gate-toggle off の制限、ack の積み増しと失効、連結したコマンドの消費、並列の呼び出しで 1 つの ack が 1 回しか使えないこと、deny された呼び出しで天の声が発火済みにならないこと |

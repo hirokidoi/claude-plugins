@@ -64,7 +64,7 @@ ORDER BY updated_at;
 
 ### ユーザー発話の記録（user-prompt-match 用）
 
-user-prompt-match ack で使用されるユーザー発話記録。UserPromptSubmit hook により自動記録される。システムの通知だけの発話は記録されない。IDE の情報や貼り付けたテキストは原文のまま残る（照合のときに除かれる）。
+user-prompt-match ack で使用されるユーザー発話記録。UserPromptSubmit hook により自動記録される。システムの通知だけの発話は記録されない。IDE の情報や貼り付けたテキスト、別のセッションから届いたメッセージは原文のまま残る（照合のときに除かれる）。
 
 ```sql
 SELECT id AS prompt_id, prompt, created_at

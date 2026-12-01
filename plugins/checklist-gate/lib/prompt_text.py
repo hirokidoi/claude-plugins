@@ -3,7 +3,9 @@
 import re
 
 SYSTEM_TAGS = ('task-notification', 'system-reminder')
-NON_AUTHORED_TAGS = SYSTEM_TAGS + ('ide_opened_file', 'ide_selection', 'pasted_content')
+NON_AUTHORED_TAGS = SYSTEM_TAGS + (
+    'ide_opened_file', 'ide_selection', 'pasted_content', 'cross-session-message',
+)
 
 
 def strip_tags(prompt: str, tags: tuple, to_end_if_unclosed: bool = True) -> str:

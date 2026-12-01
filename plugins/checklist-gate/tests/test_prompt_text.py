@@ -28,6 +28,13 @@ class TestAuthoredText(unittest.TestCase):
         prompt = '<ide_selection>line1\npush\nline3</ide_selection>\nこれ何？'
         self.assertEqual(authored_text(prompt), 'これ何？')
 
+    def test_strips_message_from_another_session(self):
+        prompt = (
+            '<cross-session-message from="uds:/tmp/peer.sock" from-name="peer" from-mode="prompting">\n'
+            'push して\n</cross-session-message>'
+        )
+        self.assertEqual(authored_text(prompt), '')
+
     def test_unclosed_block_is_removed_to_end(self):
         self.assertEqual(authored_text('OK <pasted_content id="1">git push'), 'OK')
 
@@ -51,6 +58,11 @@ class TestIsSystemOnly(unittest.TestCase):
     def test_ide_tag_with_user_text_is_not_system_only(self):
         prompt = '<ide_opened_file>/a/b.rb</ide_opened_file> OK'
         self.assertFalse(is_system_only(prompt))
+
+    def test_message_from_another_session_is_not_system_only(self):
+        self.assertFalse(is_system_only(
+            '<cross-session-message from-name="peer">確認して</cross-session-message>'
+        ))
 
     def test_paste_only_is_not_system_only(self):
         self.assertFalse(is_system_only('<pasted_content id="1">log</pasted_content id="1">'))
