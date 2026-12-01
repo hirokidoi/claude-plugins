@@ -1,7 +1,11 @@
 """The deny message explains only what the missing items need."""
+import os
 import unittest
 
-from tests.hook_harness import HookTestCase, assert_denied, example_policy, write_policy
+from tests.hook_harness import (
+    PLUGIN_DIR, PM_NAME, PM_SESSION, SESSION, HookTestCase, PmHookTestCase, assert_denied,
+    example_policy, write_policy,
+)
 
 PROMPT_MATCH_MARK = '--prompt-id'
 EXIT_ACK_MARK = 'Confirmed absent'
@@ -68,6 +72,59 @@ class TestMixedRequirements(HookTestCase):
         assert_denied(result, 'user_authorized_push', PROMPT_MATCH_MARK)
         self.assertNotIn('docs_checked', result.reason)
         self.assertNotIn(EXIT_ACK_MARK, result.reason)
+
+
+class TestPmSections(PmHookTestCase):
+    """Sessions in a PM link get a section for their side of it; others get the plain message."""
+
+    RELAY_MARK = '--pm-prompt-id'
+    OWN_MARK = 'linked to this session as their PM'
+
+    def test_a_session_without_a_link_gets_the_plain_message(self):
+        before = self.gate('git push').reason
+        self.link()
+        plain = self.gate('git push', 'plain-session').reason
+        self.assertEqual(plain, before)
+        self.assertNotIn(self.RELAY_MARK, plain)
+        self.assertNotIn(self.OWN_MARK, plain)
+
+    def test_the_sv_side_gets_the_relay_section_with_the_pm_name(self):
+        self.link()
+        result = self.gate('git push')
+        assert_denied(result, self.RELAY_MARK, PM_NAME)
+        self.assertNotIn(self.OWN_MARK, result.reason)
+
+    def test_the_pm_side_gets_the_own_section(self):
+        self.link()
+        result = self.gate('git push', PM_SESSION)
+        assert_denied(result, self.OWN_MARK)
+        self.assertNotIn(self.RELAY_MARK, result.reason)
+
+    def test_a_session_on_both_sides_gets_the_sv_section_first(self):
+        self.link()
+        self.state.add_pm_link(PM_SESSION, 'pm-of-pm', 'upper', 'offer', 1, None)
+        reason = self.gate('git push', PM_SESSION).reason
+        self.assertIn(self.RELAY_MARK, reason)
+        self.assertIn(self.OWN_MARK, reason)
+        self.assertLess(reason.index(self.RELAY_MARK), reason.index(self.OWN_MARK))
+
+    def test_sections_appear_only_for_gates_with_a_prompt_match_item(self):
+        self.link()
+        for session in (SESSION, PM_SESSION):
+            with self.subTest(session=session):
+                reason = self.gate('git commit -m x', session).reason
+                self.assertNotIn(self.RELAY_MARK, reason)
+                self.assertNotIn(self.OWN_MARK, reason)
+
+    def test_the_sections_do_not_mention_the_pm_mode_rules(self):
+        self.link()
+        for session in (SESSION, PM_SESSION):
+            self.assertNotIn('pm-mode', self.gate('git push', session).reason)
+
+    def test_the_session_context_template_has_no_pm_mode_rules_either(self):
+        for name in ('session-context.txt', 'deny-pm-relay.txt', 'deny-pm-own.txt'):
+            with open(os.path.join(PLUGIN_DIR, 'templates', name), encoding='utf-8') as f:
+                self.assertNotIn('pm-mode', f.read())
 
 
 class TestHints(HookTestCase):

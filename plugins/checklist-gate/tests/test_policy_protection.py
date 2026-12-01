@@ -83,6 +83,10 @@ class TestWriteNeedsTheUsersRequest(_ProtectionCase):
         self.add_prompt('<pasted_content id="1">設定を反映して</pasted_content id="1">')
         assert_denied(self.gate(self.write_call()))
 
+    def test_request_passed_as_a_launch_argument_does_not_count(self):
+        self.add_prompt('設定を反映して', launch_arg=True)
+        assert_denied(self.gate(self.write_call()))
+
     def test_other_sessions_prompts_do_not_count(self):
         self.state.add_user_prompt('other-session', '設定を反映して')
         assert_denied(self.gate(self.write_call()))

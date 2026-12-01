@@ -23,6 +23,7 @@ _RETENTION_DAYS = {
     'pending_effects': 7,
     'session_checks': 30,
     'acks': 30,
+    'pm_links': 7,
 }
 # Time column used to age out rows whose session row is gone.
 _ORPHAN_TIME_COLUMN = {
@@ -32,10 +33,14 @@ _ORPHAN_TIME_COLUMN = {
     'session_checks': 'checked_at',
     'acks': 'created_at',
     'pending_effects': 'created_at',
+    'pm_links': 'joined_at',
 }
 _MIGRATIONS = (
     ('acks', 'prompt_id', 'INTEGER'),
     ('sessions', 'last_active_at', 'TEXT'),
+    ('sessions', 'transcript_path', 'TEXT'),
+    ('user_prompts', 'launch_arg', 'INTEGER NOT NULL DEFAULT 0'),
+    ('user_prompts', 'prompt_uuid', 'TEXT'),
 )
 
 # --- Dataclasses ---
@@ -47,6 +52,21 @@ class UserPrompt:
     session_id: str
     prompt: str
     created_at: str
+    launch_arg: bool = False
+    prompt_uuid: Optional[str] = None
+
+
+@dataclass
+class PmLink:
+    id: int
+    session_id: str
+    pm_session_id: str
+    pm_name: str
+    via: str
+    sv_prompt_id: Optional[int]
+    pm_prompt_id: Optional[int]
+    joined_at: str
+    left_at: Optional[str]
 
 
 @dataclass
@@ -72,7 +92,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
     started_at TEXT NOT NULL,
     cwd        TEXT NOT NULL,
-    last_active_at TEXT
+    last_active_at TEXT,
+    transcript_path TEXT
 );
 
 CREATE TABLE IF NOT EXISTS session_checks (
@@ -100,7 +121,9 @@ CREATE TABLE IF NOT EXISTS user_prompts (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT    NOT NULL,
     prompt     TEXT    NOT NULL,
-    created_at TEXT    NOT NULL
+    created_at TEXT    NOT NULL,
+    launch_arg INTEGER NOT NULL DEFAULT 0,
+    prompt_uuid TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_user_prompts_session
     ON user_prompts(session_id);
@@ -144,6 +167,22 @@ CREATE TABLE IF NOT EXISTS pending_effects (
     created_at  TEXT NOT NULL,
     PRIMARY KEY (session_id, tool_use_id, kind, name)
 );
+
+CREATE TABLE IF NOT EXISTS pm_links (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id    TEXT NOT NULL,
+    pm_session_id TEXT NOT NULL,
+    pm_name       TEXT NOT NULL,
+    via           TEXT NOT NULL,
+    sv_prompt_id  INTEGER,
+    pm_prompt_id  INTEGER,
+    joined_at     TEXT NOT NULL,
+    left_at       TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_pm_links_session
+    ON pm_links(session_id);
+CREATE INDEX IF NOT EXISTS idx_pm_links_pm_session
+    ON pm_links(pm_session_id);
 
 """
 
@@ -374,13 +413,17 @@ class State:
 
     # --- UserPrompt operations ---
 
-    def add_user_prompt(self, session_id: str, prompt: str) -> int:
+    def add_user_prompt(
+        self, session_id: str, prompt: str, launch_arg: bool = False,
+        prompt_uuid: Optional[str] = None, transcript_path: Optional[str] = None,
+    ) -> int:
         """Insert a user prompt, mark the session active, and return the prompt id."""
         now = self._now()
         with self.transaction() as conn:
             cursor = conn.execute(
-                'INSERT INTO user_prompts (session_id, prompt, created_at) VALUES (?, ?, ?)',
-                (session_id, prompt, now),
+                'INSERT INTO user_prompts (session_id, prompt, created_at, launch_arg, prompt_uuid)'
+                ' VALUES (?, ?, ?, ?, ?)',
+                (session_id, prompt, now, int(launch_arg), prompt_uuid),
             )
             conn.execute(
                 'INSERT OR IGNORE INTO sessions (session_id, started_at, cwd, last_active_at)'
@@ -391,42 +434,50 @@ class State:
                 'UPDATE sessions SET last_active_at = ? WHERE session_id = ?',
                 (now, session_id),
             )
+            if transcript_path:
+                conn.execute(
+                    'UPDATE sessions SET transcript_path = ? WHERE session_id = ?',
+                    (transcript_path, session_id),
+                )
             return cursor.lastrowid
 
-    def get_user_prompt(self, prompt_id: int, session_id: str) -> Optional[UserPrompt]:
-        """Return a user prompt by id, scoped to session_id."""
-        conn = self._get_conn()
-        row = conn.execute(
-            'SELECT id, session_id, prompt, created_at '
-            'FROM user_prompts WHERE id = ? AND session_id = ?',
-            (prompt_id, session_id),
-        ).fetchone()
-        if row is None:
-            return None
+    @staticmethod
+    def _prompt_from_row(row: sqlite3.Row) -> UserPrompt:
         return UserPrompt(
             id=row['id'],
             session_id=row['session_id'],
             prompt=row['prompt'],
             created_at=row['created_at'],
+            launch_arg=bool(row['launch_arg']),
+            prompt_uuid=row['prompt_uuid'],
         )
+
+    def get_user_prompt(self, prompt_id: int, session_id: str) -> Optional[UserPrompt]:
+        """Return a user prompt by id, scoped to session_id."""
+        conn = self._get_conn()
+        row = conn.execute(
+            'SELECT id, session_id, prompt, created_at, launch_arg, prompt_uuid '
+            'FROM user_prompts WHERE id = ? AND session_id = ?',
+            (prompt_id, session_id),
+        ).fetchone()
+        return None if row is None else self._prompt_from_row(row)
 
     def get_recent_prompts(self, session_id: str, limit: int) -> List[UserPrompt]:
         """Return the last `limit` prompts of the session, newest first."""
         conn = self._get_conn()
         rows = conn.execute(
-            'SELECT id, session_id, prompt, created_at FROM user_prompts '
-            'WHERE session_id = ? ORDER BY id DESC LIMIT ?',
+            'SELECT id, session_id, prompt, created_at, launch_arg, prompt_uuid '
+            'FROM user_prompts WHERE session_id = ? ORDER BY id DESC LIMIT ?',
             (session_id, limit),
         ).fetchall()
-        return [
-            UserPrompt(
-                id=row['id'],
-                session_id=row['session_id'],
-                prompt=row['prompt'],
-                created_at=row['created_at'],
-            )
-            for row in rows
-        ]
+        return [self._prompt_from_row(row) for row in rows]
+
+    def get_transcript_path(self, session_id: str) -> Optional[str]:
+        """Return the conversation record path last reported for the session, or None."""
+        row = self._get_conn().execute(
+            'SELECT transcript_path FROM sessions WHERE session_id = ?', (session_id,)
+        ).fetchone()
+        return row['transcript_path'] if row else None
 
     def has_ack_for_prompt(self, session_id: str, item: str, prompt_id: int) -> bool:
         """Return True if any ack (consumed or not) for the item cites prompt_id."""
@@ -438,17 +489,108 @@ class State:
         return row is not None
 
     def expire_prompt_acks_before(
-        self, session_id: str, item: str, oldest_valid_prompt_id: Optional[int]
+        self, session_id: str, item: str, cited_session_id: str,
+        oldest_valid_prompt_id: Optional[int],
     ) -> None:
-        """Mark unconsumed acks of prompts older than the given id as used (None: all of them)."""
+        """Mark unconsumed acks citing cited_session_id's prompts older than the given id as used
+        (None: all of them)."""
         conn = self._get_conn()
         conn.execute(
             'UPDATE acks SET consumed_at = ? WHERE session_id = ? AND item = ? '
             'AND consumed_at IS NULL AND prompt_id IS NOT NULL '
+            'AND prompt_id IN (SELECT id FROM user_prompts WHERE session_id = ?) '
             'AND (? IS NULL OR prompt_id < ?)',
-            (self._now(), session_id, item, oldest_valid_prompt_id, oldest_valid_prompt_id),
+            (self._now(), session_id, item, cited_session_id,
+             oldest_valid_prompt_id, oldest_valid_prompt_id),
         )
         conn.commit()
+
+    def expire_prompt_acks_citing_other(
+        self, session_id: str, item: str, allowed_session_ids: List[str]
+    ) -> None:
+        """Mark unconsumed acks whose prompt is not one of the allowed sessions' (or is gone) as used."""
+        conn = self._get_conn()
+        marks = ', '.join('?' for _ in allowed_session_ids) or "''"
+        conn.execute(
+            'UPDATE acks SET consumed_at = ? WHERE session_id = ? AND item = ? '
+            'AND consumed_at IS NULL AND prompt_id IS NOT NULL '
+            f'AND prompt_id NOT IN (SELECT id FROM user_prompts WHERE session_id IN ({marks}))',
+            (self._now(), session_id, item, *allowed_session_ids),
+        )
+        conn.commit()
+
+    # --- PmLink operations ---
+
+    @staticmethod
+    def _link_from_row(row: sqlite3.Row) -> 'PmLink':
+        return PmLink(
+            id=row['id'], session_id=row['session_id'], pm_session_id=row['pm_session_id'],
+            pm_name=row['pm_name'], via=row['via'], sv_prompt_id=row['sv_prompt_id'],
+            pm_prompt_id=row['pm_prompt_id'], joined_at=row['joined_at'], left_at=row['left_at'],
+        )
+
+    def add_pm_link(
+        self, session_id: str, pm_session_id: str, pm_name: str, via: str,
+        sv_prompt_id: Optional[int], pm_prompt_id: Optional[int],
+    ) -> None:
+        """Link the session to its PM, ending the session's active link in the same write lock."""
+        now = self._now()
+        with self.transaction() as conn:
+            conn.execute(
+                'UPDATE pm_links SET left_at = ? WHERE session_id = ? AND left_at IS NULL',
+                (now, session_id),
+            )
+            conn.execute(
+                'INSERT INTO pm_links (session_id, pm_session_id, pm_name, via, sv_prompt_id,'
+                ' pm_prompt_id, joined_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                (session_id, pm_session_id, pm_name, via, sv_prompt_id, pm_prompt_id, now),
+            )
+
+    def get_active_pm_link(self, session_id: str) -> Optional[PmLink]:
+        row = self._get_conn().execute(
+            'SELECT * FROM pm_links WHERE session_id = ? AND left_at IS NULL '
+            'ORDER BY id DESC LIMIT 1',
+            (session_id,),
+        ).fetchone()
+        return None if row is None else self._link_from_row(row)
+
+    def leave_pm_link(self, session_id: str) -> bool:
+        """End the session's active link; returns False when there was none."""
+        conn = self._get_conn()
+        cursor = conn.execute(
+            'UPDATE pm_links SET left_at = ? WHERE session_id = ? AND left_at IS NULL',
+            (self._now(), session_id),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+
+    def is_active_pm(self, session_id: str) -> bool:
+        """True if an active link names the session as its PM."""
+        row = self._get_conn().execute(
+            'SELECT 1 FROM pm_links WHERE pm_session_id = ? AND left_at IS NULL LIMIT 1',
+            (session_id,),
+        ).fetchone()
+        return row is not None
+
+    def was_pm_since(self, session_id: str, since: str) -> bool:
+        """True if a link naming the session as PM is active, or ended at or after `since`.
+
+        Times are _now() strings, so string order is time order."""
+        row = self._get_conn().execute(
+            'SELECT 1 FROM pm_links WHERE pm_session_id = ? '
+            'AND (left_at IS NULL OR left_at >= ?) LIMIT 1',
+            (session_id, since),
+        ).fetchone()
+        return row is not None
+
+    def pm_join_cites(self, session_id: str, prompt_id: int) -> bool:
+        """True if any link of the session (ended ones included) was grounded on prompt_id."""
+        row = self._get_conn().execute(
+            'SELECT 1 FROM pm_links WHERE session_id = ? '
+            'AND (sv_prompt_id = ? OR pm_prompt_id = ?) LIMIT 1',
+            (session_id, prompt_id, prompt_id),
+        ).fetchone()
+        return row is not None
 
     # --- GateDeny operations ---
 

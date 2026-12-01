@@ -24,6 +24,9 @@ A user-prompt-match ack is valid only when the user has explicitly asked for the
 If the user prompt is an affirmative response (e.g. OK, yes) to an AI question, use --affirm with a quote of the AI question:
   gate-ack <item> --prompt-id 42 --affirm "<AI question quote>" --reason "<justification>"
 
+When another session's PM names this session as its SV, or the user says to join a PM, use `gate-pm join`. After joining, cite the user's approval given in the PM session with `gate-ack <item> --pm-prompt-id <id>`.
+Show the link with `gate-pm status`, and leave it with `gate-pm leave`.
+
 Details of available gates and ack items: `gate-ack --help-gates`
 Temporarily toggle a gate on/off: `gate-toggle on <name>` / `gate-toggle off <name> --prompt-id <id>`
 Turning a gate off is accepted only when the cited user prompt asks for it (a word such as "off" / "外して" together with the gate name or the word "gate" / "ゲート"). Never turn a gate off on your own judgement.

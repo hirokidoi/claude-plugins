@@ -35,6 +35,12 @@ def _apply(state: State, session_id: str, effect) -> str:
         if added == 'added':
             return ''
         return _NOT_RECORDED[added].format(item=effect.name, prompt_id=payload['prompt_id'])
+    if effect.kind == 'pm_join':
+        state.add_pm_link(
+            session_id, payload['pm_session_id'], payload['pm_name'], payload['via'],
+            payload['sv_prompt_id'], payload['pm_prompt_id'],
+        )
+        return ''
     if effect.kind == 'toggle_off':
         state.set_gate_toggle(session_id, effect.name, enabled=False)
         return ''

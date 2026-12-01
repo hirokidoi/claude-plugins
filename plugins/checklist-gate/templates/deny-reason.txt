@@ -12,3 +12,5 @@ To proceed, run:
 If you cannot articulate a concrete justification, do NOT ack — instead, ask the user for clarification or stop the operation.
 
 {prompt_match_section}
+
+{pm_section}

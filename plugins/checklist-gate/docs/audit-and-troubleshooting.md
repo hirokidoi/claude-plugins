@@ -67,10 +67,35 @@ ORDER BY updated_at;
 user-prompt-match ack で使用されるユーザー発話記録。UserPromptSubmit hook により自動記録される。システムの通知だけの発話は記録されない。IDE の情報や貼り付けたテキスト、別のセッションから届いたメッセージは原文のまま残る（照合のときに除かれる）。
 
 ```sql
-SELECT id AS prompt_id, prompt, created_at
+SELECT id AS prompt_id, prompt, created_at, launch_arg, prompt_uuid
 FROM user_prompts
 WHERE session_id = '<セッションID>'
 ORDER BY created_at;
+```
+
+`launch_arg` が 1 の発話は、セッションの起動の引数で渡されたもの。ユーザーが打ったものではないので、照合の根拠にならない。
+
+### PM との結び付けと中継の ack
+
+`gate-pm join` で成立した結び付け（外したものを含む）。`left_at` が空のものが有効な結び付け。
+
+```sql
+SELECT session_id AS sv_session, pm_session_id, pm_name, via, sv_prompt_id, pm_prompt_id,
+       joined_at, left_at
+FROM pm_links
+WHERE session_id = '<セッションID>' OR pm_session_id = '<セッションID>'
+ORDER BY joined_at;
+```
+
+中継の ack は、`prompt_id` が別のセッション（PM のセッション）の発話を指す。
+
+```sql
+SELECT a.item, a.prompt_id, p.session_id AS prompt_session, a.created_at, a.consumed_at
+FROM acks a
+JOIN user_prompts p ON p.id = a.prompt_id
+WHERE a.session_id = '<セッションID>'
+  AND p.session_id <> a.session_id
+ORDER BY a.created_at;
 ```
 
 ### 自動通過の記録
@@ -95,7 +120,7 @@ WHERE session_id = '<セッションID>';
 
 ### 確定を待っている書き込み
 
-ack の記録・gate-toggle off・前提ゲートの通過は、呼び出しが実行されるまで `pending_effects` に保留として残る。止められた呼び出しの保留は確定されず、掃除で消える。
+ack の記録・gate-toggle off・前提ゲートの通過・PM との結び付けは、呼び出しが実行されるまで `pending_effects` に保留として残る。止められた呼び出しの保留は確定されず、掃除で消える。
 
 ```sql
 SELECT tool_use_id, kind, name, created_at
@@ -138,6 +163,15 @@ WHERE session_id = '<セッションID>';
 - gate-ack の実行を許可ダイアログで拒否した場合、その ack は効かない（意図した挙動）
 - ack は、gate-ack の呼び出しが実行された後に PostToolUse フックが記録する。プラグインを更新した後に Claude Code を再起動していないと、PostToolUse フックが動かず、ack が記録されない
 - 同じ項目の ack が先に記録されていた場合は、その旨が Claude に通知される。そのまま操作を再試行すればよい
+
+### gate-pm join や中継の gate-ack が拒否される
+
+拒否の文面に、足りない条件が書かれる。よくある理由:
+
+- 招待の `join`: 送り主のセッションが一覧に見つからない・生きていない（PM のセッションが終了している）、PM のセッションの発言が直近の範囲にない、発言に役割の語（SV・PM）か SV の名前が無い、同じ発言をすでに結び付けに使っている。申し出（`--pm-name`）に切り替えると、SV のセッションで自分が打った発言だけで結び付けられる
+- 肯定の返事（`--affirm`）の拒否: PM のセッションの会話の記録に、尋ねた文面が「ユーザー本人の前の発言から返事まで」の間に無い。PM の応答が終わってから返事を送り直してもらう。作業中に打った返事は認められない
+- `--pm-prompt-id` の拒否: 結び付けが無い（`gate-pm status` で確かめる）、PM のセッションの発言が新しさの範囲の外、同じ発言を同じ SV ですでに使っている
+- 引数の発言の拒否: セッションの起動の引数で渡した発言は根拠にならない。セッションの中で言い直してもらう
 
 ### DB をリセットしたい
 

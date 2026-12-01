@@ -48,6 +48,10 @@ class TestInitSchema(_StateTestBase):
                 'cwd TEXT NOT NULL);'
                 'CREATE TABLE acks (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, '
                 'item TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL, consumed_at TEXT);'
+                'CREATE TABLE user_prompts (id INTEGER PRIMARY KEY AUTOINCREMENT, '
+                'session_id TEXT NOT NULL, prompt TEXT NOT NULL, created_at TEXT NOT NULL);'
+                "INSERT INTO user_prompts (session_id, prompt, created_at) "
+                "VALUES ('old', 'push', '2020-01-01T00:00:00+00:00');"
                 "INSERT INTO sessions VALUES ('old', '2020-01-01T00:00:00+00:00', '/x');"
                 "INSERT INTO acks (session_id, item, reason, created_at) "
                 "VALUES ('old', 'i', 'r', '2020-01-01T00:00:00+00:00');"
@@ -62,6 +66,14 @@ class TestInitSchema(_StateTestBase):
                 acks = [r[1] for r in state._get_conn().execute('PRAGMA table_info(acks)')]
                 self.assertIn('last_active_at', sessions)
                 self.assertIn('prompt_id', acks)
+                self.assertIn('transcript_path', sessions)
+                prompts = [r[1] for r in state._get_conn().execute('PRAGMA table_info(user_prompts)')]
+                self.assertIn('launch_arg', prompts)
+                self.assertIn('prompt_uuid', prompts)
+                old_prompt = state.get_recent_prompts('old', 1)[0]
+                self.assertFalse(old_prompt.launch_arg)
+                self.assertIsNone(old_prompt.prompt_uuid)
+                state.add_pm_link('old', 'pm', 'n', 'offer', 1, None)
                 self.assertTrue(state.has_unconsumed_ack('old', 'i'))
                 state.touch_session('old', '/x')
             finally:
@@ -231,34 +243,184 @@ class TestConsumeAcks(_StateTestBase):
 class TestExpirePromptAcks(_StateTestBase):
 
     def test_only_acks_of_older_prompts_are_expired(self) -> None:
-        self._ack('s1', 'push', prompt_id=5)
-        self.state.expire_prompt_acks_before('s1', 'push', 5)
+        old = self.state.add_user_prompt('s1', 'old')
+        new = self.state.add_user_prompt('s1', 'new')
+        self._ack('s1', 'push', prompt_id=old)
+        self.state.expire_prompt_acks_before('s1', 'push', 's1', old)
         self.assertTrue(self.state.has_unconsumed_ack('s1', 'push'))
-        self.state.expire_prompt_acks_before('s1', 'push', 6)
+        self.state.expire_prompt_acks_before('s1', 'push', 's1', new)
         self.assertFalse(self.state.has_unconsumed_ack('s1', 'push'))
 
     def test_none_expires_every_prompt_ack(self) -> None:
-        self._ack('s1', 'push', prompt_id=5)
-        self.state.expire_prompt_acks_before('s1', 'push', None)
+        pid = self.state.add_user_prompt('s1', 'p')
+        self._ack('s1', 'push', prompt_id=pid)
+        self.state.expire_prompt_acks_before('s1', 'push', 's1', None)
         self.assertFalse(self.state.has_unconsumed_ack('s1', 'push'))
 
     def test_acks_without_a_prompt_are_left_alone(self) -> None:
         self._ack('s1', 'review')
-        self.state.expire_prompt_acks_before('s1', 'review', None)
+        self.state.expire_prompt_acks_before('s1', 'review', 's1', None)
         self.assertTrue(self.state.has_unconsumed_ack('s1', 'review'))
 
     def test_other_items_and_sessions_are_left_alone(self) -> None:
-        self._ack('s1', 'push', prompt_id=1)
-        self._ack('s2', 'push', prompt_id=1)
-        self._ack('s1', 'other', prompt_id=1)
-        self.state.expire_prompt_acks_before('s1', 'push', None)
+        p1 = self.state.add_user_prompt('s1', 'p')
+        p2 = self.state.add_user_prompt('s2', 'p')
+        self._ack('s1', 'push', prompt_id=p1)
+        self._ack('s2', 'push', prompt_id=p2)
+        self._ack('s1', 'other', prompt_id=p1)
+        self.state.expire_prompt_acks_before('s1', 'push', 's1', None)
         self.assertTrue(self.state.has_unconsumed_ack('s2', 'push'))
         self.assertTrue(self.state.has_unconsumed_ack('s1', 'other'))
 
     def test_expired_ack_still_blocks_reuse_of_its_prompt(self) -> None:
-        self._ack('s1', 'push', prompt_id=5)
-        self.state.expire_prompt_acks_before('s1', 'push', None)
-        self.assertEqual(self._ack('s1', 'push', prompt_id=5), 'prompt_used')
+        pid = self.state.add_user_prompt('s1', 'p')
+        self._ack('s1', 'push', prompt_id=pid)
+        self.state.expire_prompt_acks_before('s1', 'push', 's1', None)
+        self.assertEqual(self._ack('s1', 'push', prompt_id=pid), 'prompt_used')
+
+    def test_only_acks_citing_the_given_session_are_touched(self) -> None:
+        own = self.state.add_user_prompt('sv', 'own')
+        pm = self.state.add_user_prompt('pm', 'pm prompt')
+        self._ack('sv', 'push', prompt_id=pm)
+        self.state.expire_prompt_acks_before('sv', 'push', 'sv', own + 1)
+        self.assertTrue(self.state.has_unconsumed_ack('sv', 'push'))
+        self.state.expire_prompt_acks_before('sv', 'push', 'pm', pm + 1)
+        self.assertFalse(self.state.has_unconsumed_ack('sv', 'push'))
+
+    def test_acks_citing_other_sessions_or_gone_prompts_expire(self) -> None:
+        own = self.state.add_user_prompt('sv', 'own')
+        pm = self.state.add_user_prompt('pm', 'pm prompt')
+        stranger = self.state.add_user_prompt('stranger', 'x')
+        for item, prompt_id, expected in (
+            ('a', own, True), ('b', pm, True), ('c', stranger, False), ('d', 9999, False),
+        ):
+            with self.subTest(item=item):
+                self._ack('sv', item, prompt_id=prompt_id)
+                self.state.expire_prompt_acks_citing_other('sv', item, ['sv', 'pm'])
+                self.assertEqual(self.state.has_unconsumed_ack('sv', item), expected)
+
+    def test_citing_other_leaves_acks_without_a_prompt_and_other_items(self) -> None:
+        self._ack('sv', 'review')
+        stranger = self.state.add_user_prompt('stranger', 'x')
+        self._ack('sv', 'other', prompt_id=stranger)
+        self.state.expire_prompt_acks_citing_other('sv', 'push', ['sv'])
+        self.assertTrue(self.state.has_unconsumed_ack('sv', 'review'))
+        self.assertTrue(self.state.has_unconsumed_ack('sv', 'other'))
+
+    def test_no_allowed_session_expires_every_prompt_ack(self) -> None:
+        pid = self.state.add_user_prompt('sv', 'own')
+        self._ack('sv', 'push', prompt_id=pid)
+        self.state.expire_prompt_acks_citing_other('sv', 'push', [])
+        self.assertFalse(self.state.has_unconsumed_ack('sv', 'push'))
+
+
+class TestPmLinks(_StateTestBase):
+
+    def _link(self, sv='sv', pm='pm', via='invite', sv_prompt=1, pm_prompt=2) -> None:
+        self.state.add_pm_link(sv, pm, 'pm-name', via, sv_prompt, pm_prompt)
+
+    def test_a_new_link_is_active_and_carries_its_grounds(self) -> None:
+        self.assertIsNone(self.state.get_active_pm_link('sv'))
+        self._link()
+        link = self.state.get_active_pm_link('sv')
+        self.assertEqual(
+            (link.pm_session_id, link.pm_name, link.via, link.sv_prompt_id, link.pm_prompt_id),
+            ('pm', 'pm-name', 'invite', 1, 2),
+        )
+        self.assertIsNone(link.left_at)
+
+    def test_offer_has_no_pm_prompt(self) -> None:
+        self._link(via='offer', pm_prompt=None)
+        self.assertIsNone(self.state.get_active_pm_link('sv').pm_prompt_id)
+
+    def test_relinking_ends_the_previous_link_and_keeps_its_record(self) -> None:
+        self._link(pm='pm1')
+        self._link(pm='pm2', sv_prompt=3, pm_prompt=4)
+        self.assertEqual(self.state.get_active_pm_link('sv').pm_session_id, 'pm2')
+        rows = self._sql('SELECT pm_session_id, left_at FROM pm_links ORDER BY id')
+        self.assertIsNotNone(rows[0]['left_at'])
+        self.assertIsNone(rows[1]['left_at'])
+
+    def test_leave_ends_the_active_link_once(self) -> None:
+        self._link()
+        self.assertTrue(self.state.leave_pm_link('sv'))
+        self.assertIsNone(self.state.get_active_pm_link('sv'))
+        self.assertFalse(self.state.leave_pm_link('sv'))
+
+    def test_links_are_per_session(self) -> None:
+        self._link(sv='sv1')
+        self.assertIsNone(self.state.get_active_pm_link('sv2'))
+        self.assertFalse(self.state.leave_pm_link('sv2'))
+        self.assertIsNotNone(self.state.get_active_pm_link('sv1'))
+
+    def test_is_active_pm_is_false_once_the_link_is_left(self) -> None:
+        self.assertFalse(self.state.is_active_pm('pm'))
+        self._link()
+        self.assertTrue(self.state.is_active_pm('pm'))
+        self.assertFalse(self.state.is_active_pm('sv'))
+        self.state.leave_pm_link('sv')
+        self.assertFalse(self.state.is_active_pm('pm'))
+
+    def test_join_cites_either_prompt_even_after_leaving(self) -> None:
+        self._link(sv_prompt=11, pm_prompt=22)
+        self.state.leave_pm_link('sv')
+        self.assertTrue(self.state.pm_join_cites('sv', 11))
+        self.assertTrue(self.state.pm_join_cites('sv', 22))
+        self.assertFalse(self.state.pm_join_cites('sv', 33))
+        self.assertFalse(self.state.pm_join_cites('other', 11))
+
+    def _set_left_at(self, value) -> None:
+        self.state._get_conn().execute('UPDATE pm_links SET left_at = ?', (value,))
+        self.state._get_conn().commit()
+
+    def test_was_pm_since_while_the_link_is_active(self) -> None:
+        self._link()
+        self.assertTrue(self.state.was_pm_since('pm', NOW))
+
+    def test_was_pm_since_compares_the_time_the_link_ended(self) -> None:
+        self._link()
+        since = '2020-06-01T00:00:00+00:00'
+        for left_at, expected in (
+            ('2020-06-02T00:00:00+00:00', True),
+            (since, True),
+            ('2020-05-31T00:00:00+00:00', False),
+        ):
+            with self.subTest(left_at=left_at):
+                self._set_left_at(left_at)
+                self.assertEqual(self.state.was_pm_since('pm', since), expected)
+
+    def test_was_pm_since_uses_the_time_a_real_leave_writes(self) -> None:
+        self._link()
+        self.state.leave_pm_link('sv')
+        self.assertTrue(self.state.was_pm_since('pm', AGED_TIME))
+        self.assertFalse(self.state.was_pm_since('pm', NOW))
+
+    def test_was_pm_since_is_false_for_the_sv_side_and_for_no_link(self) -> None:
+        self.assertFalse(self.state.was_pm_since('pm', AGED_TIME))
+        self._link()
+        self.assertFalse(self.state.was_pm_since('sv', AGED_TIME))
+
+
+class TestUserPromptRecord(_StateTestBase):
+
+    def test_launch_arg_and_uuid_are_recorded_and_default_off(self) -> None:
+        plain = self.state.add_user_prompt('s1', 'typed')
+        marked = self.state.add_user_prompt('s1', 'arg', launch_arg=True, prompt_uuid='u-1')
+        self.assertFalse(self.state.get_user_prompt(plain, 's1').launch_arg)
+        self.assertIsNone(self.state.get_user_prompt(plain, 's1').prompt_uuid)
+        prompt = self.state.get_user_prompt(marked, 's1')
+        self.assertTrue(prompt.launch_arg)
+        self.assertEqual(prompt.prompt_uuid, 'u-1')
+        self.assertTrue(self.state.get_recent_prompts('s1', 1)[0].launch_arg)
+
+    def test_transcript_path_is_kept_per_session_and_follows_the_latest(self) -> None:
+        self.assertIsNone(self.state.get_transcript_path('s1'))
+        self.state.add_user_prompt('s1', 'a', transcript_path='/a.jsonl')
+        self.state.add_user_prompt('s1', 'b')
+        self.assertEqual(self.state.get_transcript_path('s1'), '/a.jsonl')
+        self.state.add_user_prompt('s1', 'c', transcript_path='/c.jsonl')
+        self.assertEqual(self.state.get_transcript_path('s1'), '/c.jsonl')
+        self.assertIsNone(self.state.get_transcript_path('s2'))
 
 
 # ---- GateToggle operations ----

@@ -57,16 +57,32 @@ class HookResult:
         return f'HookResult(rc={self.returncode}, stdout={self.stdout!r}, stderr={self.stderr!r})'
 
 
+def config_dir_of(data_dir: str) -> str:
+    """The Claude config directory the hooks see: always inside the test's own temporary tree."""
+    return os.path.join(data_dir, 'claude-config')
+
+
 def _env(data_dir: str) -> dict:
-    return {**os.environ, 'CLAUDE_PLUGIN_DATA': data_dir}
+    return {
+        **os.environ, 'CLAUDE_PLUGIN_DATA': data_dir, 'CLAUDE_CONFIG_DIR': config_dir_of(data_dir),
+    }
+
+
+def _hook_command(script: str) -> dict:
+    """Popen arguments that start the hook under a parent shell named claude with no arguments,
+    so the name search for the session process never reaches a real claude above the tests."""
+    return {
+        'args': ['claude', '-c', '"$0" "$@"; exit $?', sys.executable, script],
+        'executable': '/bin/sh',
+    }
 
 
 def run_hook(script: str, hook_input, data_dir: str) -> HookResult:
     """Run a hook script with hook_input (dict, or str for raw stdin)."""
     stdin = hook_input if isinstance(hook_input, str) else json.dumps(hook_input)
     proc = subprocess.run(
-        [sys.executable, script], input=stdin, capture_output=True, text=True,
-        env=_env(data_dir), timeout=HOOK_TIMEOUT_SECONDS,
+        input=stdin, capture_output=True, text=True,
+        env=_env(data_dir), timeout=HOOK_TIMEOUT_SECONDS, **_hook_command(script),
     )
     return HookResult(proc.returncode, proc.stdout, proc.stderr)
 
@@ -75,8 +91,8 @@ def run_hooks_parallel(script: str, hook_inputs: list, data_dir: str) -> List[Ho
     """Start one process per input, hand them all their input at about the same time."""
     procs = [
         subprocess.Popen(
-            [sys.executable, script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, env=_env(data_dir),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, env=_env(data_dir), **_hook_command(script),
         )
         for _ in hook_inputs
     ]
@@ -136,6 +152,87 @@ def assert_context(result: HookResult, substring: str) -> None:
     assert substring in result.context, f'{substring!r} not in context: {result.context}'
 
 
+def spawn_sleeper() -> subprocess.Popen:
+    """A live process whose pid stands for a session's process; end it to make the session dead."""
+    return subprocess.Popen(['sleep', str(HOOK_TIMEOUT_SECONDS * 4)])
+
+
+def write_session_entry(data_dir: str, pid: int, session_id: str, name: str, **extra) -> dict:
+    """sessions/<pid>.json in the test's config directory."""
+    entry = {
+        'pid': pid, 'sessionId': session_id, 'name': name, 'cwd': '/repo',
+        'messagingSocketPath': socket_path_of(data_dir, pid), 'entrypoint': 'cli',
+        **extra,
+    }
+    sessions = os.path.join(config_dir_of(data_dir), 'sessions')
+    os.makedirs(sessions, exist_ok=True)
+    with open(os.path.join(sessions, f'{pid}.json'), 'w', encoding='utf-8') as f:
+        json.dump(entry, f)
+    return entry
+
+
+def socket_path_of(data_dir: str, pid: int) -> str:
+    return os.path.join(config_dir_of(data_dir), 'sockets', f'{pid}.sock')
+
+
+def peer_message(data_dir: str, pid: int, name: str, body: str) -> str:
+    """The prompt text a receiving session gets for a message from another session."""
+    return (
+        f'<cross-session-message from="uds:{socket_path_of(data_dir, pid)}" from-name="{name}" '
+        f'from-mode="default">\n{body}\n</cross-session-message>'
+    )
+
+
+def transcript_path_of(data_dir: str, session_id: str) -> str:
+    return os.path.join(config_dir_of(data_dir), 'projects', 'proj', f'{session_id}.jsonl')
+
+
+def write_transcript(path: str, rows: list, raw_lines: Optional[List[str]] = None) -> str:
+    """A conversation record: one JSON row per line (raw_lines are appended as they are)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as f:
+        for row in rows:
+            f.write(json.dumps(row) + '\n')
+        for line in raw_lines or []:
+            f.write(line + '\n')
+    return path
+
+
+def human_row(prompt_uuid: str, text: str = 'x') -> dict:
+    return {
+        'type': 'user', 'promptId': prompt_uuid, 'origin': {'kind': 'human'},
+        'message': {'role': 'user', 'content': text},
+    }
+
+
+def assistant_row(text: str, sidechain: bool = False) -> dict:
+    return {
+        'type': 'assistant', 'isSidechain': sidechain,
+        'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': text}]},
+    }
+
+
+def peer_row(prompt_uuid: str) -> dict:
+    return {
+        'type': 'user', 'promptId': prompt_uuid, 'origin': {'kind': 'peer'},
+        'message': {'role': 'user', 'content': 'report'},
+    }
+
+
+def tool_result_row(prompt_uuid: str) -> dict:
+    return {
+        'type': 'user', 'promptId': prompt_uuid,
+        'message': {'role': 'user', 'content': [{'type': 'tool_result', 'content': 'ok'}]},
+    }
+
+
+def attachment_row(attachment_type: str, origin_kind: str) -> dict:
+    return {
+        'type': 'attachment',
+        'attachment': {'type': attachment_type, 'origin': {'kind': origin_kind}},
+    }
+
+
 def example_policy() -> dict:
     with open(POLICY_EXAMPLE, encoding='utf-8') as f:
         return json.load(f)
@@ -166,24 +263,39 @@ class HookTestCase(unittest.TestCase):
         self.state = State(os.path.join(self.data_dir, DB_NAME))
         self.state.init_schema()
         self.state.touch_session(SESSION, '/repo')
+        self.config_dir = config_dir_of(self.data_dir)
+        self._sleepers: List[subprocess.Popen] = []
 
     def tearDown(self) -> None:
+        for proc in self._sleepers:
+            proc.kill()
+            proc.wait()
         self.state.close()
         self._tmp.cleanup()
+
+    def live_session(self, session_id: str, name: str) -> subprocess.Popen:
+        """A session with a live process and a sessions/<pid>.json entry."""
+        proc = spawn_sleeper()
+        self._sleepers.append(proc)
+        write_session_entry(self.data_dir, proc.pid, session_id, name)
+        return proc
+
+    def peer_message(self, proc: subprocess.Popen, name: str, body: str) -> str:
+        return peer_message(self.data_dir, proc.pid, name, body)
 
     def make_policy(self) -> dict:
         return copy.deepcopy(example_policy())
 
-    def gate(self, command_or_call) -> HookResult:
+    def gate(self, command_or_call, session_id: str = SESSION) -> HookResult:
         if isinstance(command_or_call, dict):
             return run_hook(GATE_CHECK, command_or_call, self.data_dir)
-        return run_hook(GATE_CHECK, bash_call(command_or_call), self.data_dir)
+        return run_hook(GATE_CHECK, bash_call(command_or_call, session_id), self.data_dir)
 
     def gate_tool(self, tool_name: str, tool_input: dict) -> HookResult:
         return run_hook(GATE_CHECK, tool_call(tool_name, tool_input), self.data_dir)
 
-    def add_prompt(self, text: str) -> int:
-        return self.state.add_user_prompt(SESSION, text)
+    def add_prompt(self, text: str, session_id: str = SESSION, **record) -> int:
+        return self.state.add_user_prompt(session_id, text, **record)
 
     def confirm(self, call: dict) -> HookResult:
         """PostToolUse for a call that ran without error."""
@@ -204,10 +316,10 @@ class HookTestCase(unittest.TestCase):
         assert result.returncode == 0 and result.stderr == '', result
         return result.hook['updatedInput']['command']
 
-    def gate_command(self, command: str, confirm: bool = True) -> str:
-        """Run a gate-ack / gate-toggle command as Claude Code does: hook rewrite, bash, then
-        PostToolUse when bash exited 0 (confirm=False: the call was stopped after the hook)."""
-        call = bash_call(command)
+    def gate_command(self, command: str, confirm: bool = True, session_id: str = SESSION) -> str:
+        """Run a gate-ack / gate-toggle / gate-pm command as Claude Code does: hook rewrite, bash,
+        then PostToolUse when bash exited 0 (confirm=False: the call was stopped after the hook)."""
+        call = bash_call(command, session_id)
         result = self.gate(call)
         assert result.returncode == 0 and result.stderr == '', result
         proc = subprocess.run(
@@ -221,18 +333,63 @@ class HookTestCase(unittest.TestCase):
             output += confirmed.context
         return output
 
-    def deny_then_ack(self, gate_name: str, command: str, item: str, **ack_args) -> str:
+    def deny_then_ack(
+        self, gate_name: str, command: str, item: str, session_id: str = SESSION, **ack_args
+    ) -> str:
         """Provoke a deny (deny-first), then ack the item."""
-        assert_denied(self.gate(command), gate_name)
+        assert_denied(self.gate(command, session_id), gate_name)
         args = ''.join(f' --{k.replace("_", "-")} {v}' for k, v in ack_args.items())
-        return self.gate_command(f'gate-ack {item}{args} --reason xxxxxxxxxxxxxxxxxxxxxxxx')
+        return self.gate_command(
+            f'gate-ack {item}{args} --reason xxxxxxxxxxxxxxxxxxxxxxxx', session_id=session_id
+        )
 
-    def unconsumed(self, item: str) -> int:
+    def unconsumed(self, item: str, session_id: str = SESSION) -> int:
         row = self.state._get_conn().execute(
             'SELECT COUNT(*) FROM acks WHERE session_id = ? AND item = ? AND consumed_at IS NULL',
-            (SESSION, item),
+            (session_id, item),
         ).fetchone()
         return row[0]
+
+
+PM_SESSION = 'pm-sess'
+PM_NAME = 'app-pm'
+SV_NAME = 'app-a1'
+PUSH_ITEM = 'user_authorized_push'
+REASON = 'x' * 40
+
+
+class PmHookTestCase(HookTestCase):
+    """The default session as an SV (named SV_NAME) and a second session as its PM (PM_NAME), both
+    with a live process and a sessions/<pid>.json entry."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.state.touch_session(PM_SESSION, '/pm')
+        self.pm_proc = self.live_session(PM_SESSION, PM_NAME)
+        self.sv_proc = self.live_session(SESSION, SV_NAME)
+
+    def pm_says(self, text: str, **record) -> int:
+        """A prompt the user typed in the PM session."""
+        return self.add_prompt(text, PM_SESSION, **record)
+
+    def invitation(self, body: str = '参加してください') -> int:
+        """A message from the PM arriving in the SV session as a prompt."""
+        return self.add_prompt(self.peer_message(self.pm_proc, PM_NAME, body))
+
+    def join(self, args: str, **kwargs) -> str:
+        return self.gate_command(f'gate-pm join {args}', **kwargs)
+
+    def join_by_invitation(self, pm_text: str = f'{SV_NAME} を SV にして') -> str:
+        n = self.pm_says(pm_text)
+        s = self.invitation()
+        return self.join(f'--prompt-id {s} --pm-prompt-id {n}')
+
+    def link(self) -> None:
+        output = self.join_by_invitation()
+        assert 'accepted' in output and self.state.get_active_pm_link(SESSION), output
+
+    def relay_ack(self, args: str, session_id: str = SESSION) -> str:
+        return self.gate_command(f'gate-ack {PUSH_ITEM} {args} --reason {REASON}', session_id=session_id)
 
 
 # --- DB rows for housekeeping tests ---
@@ -262,6 +419,10 @@ def seed_row(state: State, table: str, session_id: str, timestamp: str) -> None:
         'pending_effects': (
             '(session_id, tool_use_id, kind, name, payload, created_at)',
             (session_id, 't', 'k', 'n', '{}', timestamp),
+        ),
+        'pm_links': (
+            '(session_id, pm_session_id, pm_name, via, sv_prompt_id, joined_at)',
+            (session_id, 'pm', 'pm-name', 'offer', 1, timestamp),
         ),
     }[table]
     columns, values = sql

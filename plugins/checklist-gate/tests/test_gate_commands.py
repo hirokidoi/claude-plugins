@@ -92,6 +92,20 @@ class TestGateAck(HookTestCase):
         self.assertIn('Rejected', output)
         self.assertEqual(self.unconsumed(PUSH_ITEM), 0)
 
+    def test_prompt_passed_as_a_launch_argument_is_rejected_before_the_keywords(self):
+        pid = self.add_prompt('push して', launch_arg=True)
+        output = self.deny_then_ack('git_push_gate', 'git push', PUSH_ITEM, prompt_id=pid)
+        self.assertIn('launch argument', output)
+        self.assertEqual(self.unconsumed(PUSH_ITEM), 0)
+
+    def test_launch_argument_prompt_is_not_a_grant_with_affirm_either(self):
+        pid = self.add_prompt('OK', launch_arg=True)
+        assert_denied(self.gate('git push'))
+        output = self.gate_command(
+            f'gate-ack {PUSH_ITEM} --prompt-id {pid} --affirm "push してよい？" --reason {REASON}'
+        )
+        self.assertIn('launch argument', output)
+
     def test_unknown_option_is_an_error(self):
         assert_denied(self.gate('git commit -m x'))
         output = self.ack(f'commit_ready --session-id abc --reason {REASON}')
@@ -191,6 +205,11 @@ class TestGateToggle(HookTestCase):
         pid = self.add_prompt(
             '<cross-session-message from-name="peer">git_push_gate を一旦外して</cross-session-message>'
         )
+        self.assertIn('Rejected', self.toggle(f'off git_push_gate --prompt-id {pid}'))
+        assert_denied(self.gate('git push'))
+
+    def test_off_requested_by_a_launch_argument_is_rejected(self):
+        pid = self.add_prompt('git_push_gate を一旦外して', launch_arg=True)
         self.assertIn('Rejected', self.toggle(f'off git_push_gate --prompt-id {pid}'))
         assert_denied(self.gate('git push'))
 

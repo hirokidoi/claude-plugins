@@ -5,7 +5,7 @@ Reads hook input from stdin (JSON), evaluates gates defined in policy.json,
 and outputs a structured JSON response (permissionDecision deny, additionalContext
 or updatedInput). Silence with exit code 0 means the call passes.
 
-Also intercepts gate-ack / gate-toggle commands and handles them internally
+Also intercepts gate-ack / gate-toggle / gate-pm commands and handles them internally
 via updatedInput (no external CLI binary required).
 
 Anything abnormal blocks the call when a gate that has require may apply.
@@ -26,9 +26,16 @@ from policy import (
     PolicyError, format_errors, gates_requiring, load_policy, parse_policy, parse_tool_pattern,
     policy_path,
 )
-from prompt_text import authored_text
+from prompt_text import authored_text, cross_session_sender
+from session_registry import config_dir, entries_named, entry_for_pid, entry_for_session
 from shell_parse import OPAQUE, command_forms
-from state import State
+from state import State, UserPrompt
+from transcript import text_since_previous_human_prompt
+
+
+def _user_text(prompt: UserPrompt) -> str:
+    """The part of the prompt the user typed; empty for a prompt passed as a launch argument."""
+    return '' if prompt.launch_arg else authored_text(prompt.prompt)
 
 
 def _normalize_keyword_text(text: str) -> str:
@@ -134,6 +141,7 @@ def _build_deny_reason(
     gate_name: str,
     missing_items: list,
     ack_items_cfg: dict,
+    pm_section: str = '',
 ) -> str:
     """Build deny reason text from template and missing ack items."""
     ack_bin = 'gate-ack'
@@ -175,8 +183,22 @@ def _build_deny_reason(
         'ack_hint': '\n'.join(hint_lines),
         'exit_section': exit_section,
         'prompt_match_section': prompt_match_section,
+        'pm_section': pm_section,
     })
     return re.sub(r'\n{3,}', '\n\n', result).strip() + '\n'
+
+
+def _pm_section(state: State, session_id: str, items: list, ack_items_cfg: dict) -> str:
+    """The deny-message part for a session in a PM link: SV side first, then PM side."""
+    if not any(ack_items_cfg[item]['type'] == 'user-prompt-match' for item in items):
+        return ''
+    sections = []
+    link = state.get_active_pm_link(session_id)
+    if link is not None:
+        sections.append(_fill(_load_template('deny-pm-relay.txt'), {'pm_name': link.pm_name}))
+    if state.is_active_pm(session_id):
+        sections.append(_load_template('deny-pm-own.txt'))
+    return '\n'.join(section.strip() for section in sections)
 
 
 # --- gate-ack / gate-toggle ---
@@ -222,13 +244,15 @@ def _first_word(command: str) -> str:
 def _handle_gate_command(
     command: str, head: str, session_id: str, state: State, tool_use_id: Optional[str]
 ) -> str:
-    """Parse and handle gate-ack / gate-toggle commands internally."""
+    """Parse and handle gate-ack / gate-toggle / gate-pm commands internally."""
     try:
         tokens = shlex.split(command)
     except ValueError:
         return _shell_message(f'[{head}] Error: failed to parse command', error=True)
     if head == 'gate-ack':
         return _handle_gate_ack(tokens[1:], session_id, state, tool_use_id)
+    if head == 'gate-pm':
+        return _handle_gate_pm(tokens[1:], session_id, state, tool_use_id)
     return _handle_gate_toggle(tokens[1:], session_id, state, tool_use_id)
 
 
@@ -242,7 +266,7 @@ def _handle_gate_ack(args: list, session_id: str, state: State, tool_use_id: Opt
     """Handle gate-ack command internally."""
     try:
         positionals, options = _parse_gate_args(
-            args, ('--reason', '--prompt-id', '--affirm'), ('--help-gates',)
+            args, ('--reason', '--prompt-id', '--pm-prompt-id', '--affirm'), ('--help-gates',)
         )
     except ValueError as e:
         return _shell_message(f'[gate-ack] Error: {e}', error=True)
@@ -261,9 +285,14 @@ def _handle_gate_ack(args: list, session_id: str, state: State, tool_use_id: Opt
     item = positionals[0]
     reason = options.get('--reason')
     prompt_id_str = options.get('--prompt-id')
+    pm_prompt_id_str = options.get('--pm-prompt-id')
     affirm_text = options.get('--affirm')
     if reason is None:
         return _shell_message('[gate-ack] Error: --reason is required', error=True)
+    if prompt_id_str is not None and pm_prompt_id_str is not None:
+        return _shell_message(
+            '[gate-ack] Error: --prompt-id and --pm-prompt-id cannot be used together', error=True
+        )
 
     policy, error = _policy_for_command('gate-ack')
     if error:
@@ -277,6 +306,12 @@ def _handle_gate_ack(args: list, session_id: str, state: State, tool_use_id: Opt
         )
 
     cfg = ack_items[item]
+    if pm_prompt_id_str is not None and cfg['type'] != 'user-prompt-match':
+        return _shell_message(
+            f'[gate-ack] Error: --pm-prompt-id is only for user-prompt-match items, '
+            f'and {item} is a {cfg["type"]} item',
+            error=True,
+        )
     min_len = cfg['min_reason_length']
     if len(reason) < min_len:
         return _shell_message(
@@ -312,72 +347,41 @@ def _handle_gate_ack(args: list, session_id: str, state: State, tool_use_id: Opt
     prompt_id = None
     if item_type == 'user-prompt-match':
         # --- user-prompt-match validation ---
-        if prompt_id_str is None:
+        relay = pm_prompt_id_str is not None
+        id_option = '--pm-prompt-id' if relay else '--prompt-id'
+        id_str = pm_prompt_id_str if relay else prompt_id_str
+        if id_str is None:
             return _shell_message(
                 '[gate-ack] Error: --prompt-id is required for user-prompt-match items',
                 error=True,
             )
         try:
-            prompt_id = int(prompt_id_str)
+            prompt_id = int(id_str)
         except ValueError:
             return _shell_message(
-                f'[gate-ack] Error: --prompt-id must be an integer, got "{prompt_id_str}"',
+                f'[gate-ack] Error: {id_option} must be an integer, got "{id_str}"',
                 error=True,
             )
-
-        # 1. Prompt existence check
-        user_prompt = state.get_user_prompt(prompt_id, session_id)
-        if user_prompt is None:
-            return _shell_message(
-                f'[gate-ack] Error: prompt_id {prompt_id} not found in user prompts for this session.',
-                error=True,
-            )
-
-        # 2. Prompt distance check
         max_distance = cfg['max_prompt_distance']
-        recent_ids = [p.id for p in state.get_recent_prompts(session_id, max_distance)]
-        if prompt_id not in recent_ids:
-            oldest_msg = f' (oldest valid: {min(recent_ids)})' if recent_ids else ''
-            return _shell_message(
-                f'[gate-ack] Error: prompt_id {prompt_id} is too old. '
-                f'Only the last {max_distance} prompts are valid{oldest_msg}.',
-                error=True,
-            )
-
-        # 3. One prompt authorizes one operation
-        used_reject = _shell_message(
-            f'[gate-ack] Rejected: prompt_id {prompt_id} has already been used for {item}. '
-            f'Ask the user again.',
-            error=True,
-        )
-        if state.has_ack_for_prompt(session_id, item, prompt_id):
-            return used_reject
-
-        # 4. Keyword validation (--affirm aware)
-        unified_reject = _shell_message(
-            '[gate-ack] Rejected: insufficient grounds for authorization. '
-            'Re-confirm with the user and gather the necessary context before retrying.',
-            error=True,
-        )
-        prompt_text = authored_text(user_prompt.prompt)
-
-        if affirm_text is not None:
-            # --- Affirm flow ---
-            affirm_keywords = policy['affirm_keywords']
-            if not affirm_keywords:
+        if relay:
+            link = state.get_active_pm_link(session_id)
+            if link is None:
                 return _shell_message(
-                    '[gate-ack] Rejected: --affirm is unavailable because affirm_keywords '
-                    'is empty in policy.json.',
+                    '[gate-ack] Rejected: this session is not linked to a PM session, so '
+                    '--pm-prompt-id cannot be used. Cite a prompt of this session with --prompt-id.',
                     error=True,
                 )
-            if not _mentions_any(prompt_text, affirm_keywords):
-                return unified_reject
-            checked_text = affirm_text
+            owner_id = link.pm_session_id
+            recent_ids = _recent_user_prompt_ids(state, owner_id, max_distance)
         else:
-            checked_text = prompt_text
-
-        if not _authorizes(checked_text, cfg):
-            return unified_reject
+            owner_id = session_id
+            recent_ids = _own_recent_prompt_ids(state, session_id, max_distance)
+        rejection = _verify_prompt_grant(
+            state, session_id, owner_id, prompt_id, item, cfg, policy, affirm_text,
+            recent_ids, relay,
+        )
+        if rejection:
+            return _shell_message(rejection, error=True)
 
     if not tool_use_id:
         return _shell_message(f'[gate-ack] {_NO_TOOL_USE_ID}', error=True)
@@ -391,6 +395,277 @@ def _handle_gate_ack(args: list, session_id: str, state: State, tool_use_id: Opt
     # required items to accept all acks after a single deny.
 
     return _shell_message(f'[gate-ack] {item} acknowledged (type: {item_type})')
+
+
+# Design value: how many of a PM session's latest prompts are looked through for the user's own.
+_PM_PROMPT_SCAN_LIMIT = 50
+
+
+def _recent_user_prompt_ids(state: State, session_id: str, distance: int) -> List[int]:
+    """The latest `distance` prompts the user typed (messages from other sessions and launch
+    arguments are not counted), newest first."""
+    prompts = state.get_recent_prompts(session_id, _PM_PROMPT_SCAN_LIMIT)
+    return [p.id for p in prompts if _user_text(p)][:distance]
+
+
+def _own_recent_prompt_ids(state: State, session_id: str, distance: int) -> List[int]:
+    """The recent prompts a session may cite for itself; a PM session counts only the user's own."""
+    if state.is_active_pm(session_id):
+        return _recent_user_prompt_ids(state, session_id, distance)
+    return [p.id for p in state.get_recent_prompts(session_id, distance)]
+
+
+def _squash(text: str) -> str:
+    return re.sub(r'\s+', '', text).lower()
+
+
+def _trusted_transcript_path(recorded: str, session_id: str) -> Optional[str]:
+    """The recorded conversation path when it is <config dir>/projects/**/<session_id>.jsonl."""
+    projects = os.path.realpath(os.path.join(config_dir(), 'projects'))
+    real = os.path.realpath(recorded)
+    if os.path.basename(real) != f'{session_id}.jsonl' or not real.startswith(projects + os.sep):
+        return None
+    return real
+
+
+def _output_quotes(state: State, pm_session_id: str, pm_prompt: UserPrompt, quote: str) -> bool:
+    """True if the PM session's output since the user's previous prompt contains the quote."""
+    recorded = state.get_transcript_path(pm_session_id)
+    if not pm_prompt.prompt_uuid or not recorded or not _squash(quote):
+        return False
+    path = _trusted_transcript_path(recorded, pm_session_id)
+    if path is None:
+        return False
+    text = text_since_previous_human_prompt(path, pm_prompt.prompt_uuid)
+    return text is not None and _squash(quote) in _squash(text)
+
+
+def _verify_prompt_grant(
+    state: State, session_id: str, owner_id: str, prompt_id: int, item: str, cfg: dict,
+    policy: dict, affirm_text: Optional[str], recent_ids: List[int], relay: bool,
+) -> Optional[str]:
+    """Rejection message unless the user's prompt grants the item; owner_id is the session that
+    holds the prompt (the PM session when relay)."""
+    where = 'of the linked PM session' if relay else 'for this session'
+    # 1. Prompt existence check
+    user_prompt = state.get_user_prompt(prompt_id, owner_id)
+    if user_prompt is None:
+        return f'[gate-ack] Error: prompt_id {prompt_id} not found in user prompts {where}.'
+
+    # 2. Prompt distance check
+    max_distance = cfg['max_prompt_distance']
+    if prompt_id not in recent_ids:
+        oldest_msg = f' (oldest valid: {min(recent_ids)})' if recent_ids else ''
+        scope = 'prompts the user typed in the PM session' if relay else 'prompts'
+        return (
+            f'[gate-ack] Error: prompt_id {prompt_id} is too old. '
+            f'Only the last {max_distance} {scope} are valid{oldest_msg}.'
+        )
+
+    # 3. One prompt authorizes one operation
+    if state.has_ack_for_prompt(session_id, item, prompt_id):
+        return (
+            f'[gate-ack] Rejected: prompt_id {prompt_id} has already been used for {item}. '
+            f'Ask the user again.'
+        )
+
+    # 4. A prompt passed as a launch argument was not typed by the user
+    if user_prompt.launch_arg:
+        return (
+            f'[gate-ack] Rejected: prompt_id {prompt_id} was passed to the session as a launch '
+            f'argument, not typed by the user. Ask the user to say it in the session.'
+        )
+
+    # 5. Keyword validation (--affirm aware)
+    unified_reject = (
+        '[gate-ack] Rejected: insufficient grounds for authorization. '
+        'Re-confirm with the user and gather the necessary context before retrying.'
+    )
+    prompt_text = _user_text(user_prompt)
+
+    if affirm_text is not None:
+        # --- Affirm flow ---
+        affirm_keywords = policy['affirm_keywords']
+        if not affirm_keywords:
+            return (
+                '[gate-ack] Rejected: --affirm is unavailable because affirm_keywords '
+                'is empty in policy.json.'
+            )
+        if not _mentions_any(prompt_text, affirm_keywords):
+            return unified_reject
+        checked_text = affirm_text
+    else:
+        checked_text = prompt_text
+
+    if not _authorizes(checked_text, cfg):
+        return unified_reject
+    if relay and affirm_text is not None and not _output_quotes(
+        state, owner_id, user_prompt, affirm_text
+    ):
+        return (
+            '[gate-ack] Rejected: the PM session record does not show that text between the '
+            "user's previous prompt and this reply. Ask the user to answer after the PM has "
+            'finished responding, or to say the approval in words.'
+        )
+    return None
+
+
+# --- gate-pm ---
+
+_PM_ROLE_WORDS = ['SV', 'PM']
+
+
+def _optional_policy() -> Optional[dict]:
+    try:
+        return load_policy(policy_path(_data_dir()))
+    except PolicyError:
+        return None
+
+
+def _handle_gate_pm(
+    args: list, session_id: str, state: State, tool_use_id: Optional[str]
+) -> str:
+    """Handle gate-pm join / leave / status internally."""
+    try:
+        positionals, options = _parse_gate_args(
+            args, ('--prompt-id', '--pm-prompt-id', '--affirm', '--pm-name'), ()
+        )
+    except ValueError as e:
+        return _shell_message(f'[gate-pm] Error: {e}', error=True)
+    if len(positionals) != 1:
+        return _shell_message('[gate-pm] Error: subcommand required (join/leave/status)', error=True)
+    subcmd = positionals[0]
+    if subcmd in ('leave', 'status'):
+        if options:
+            return _shell_message(f'[gate-pm] Error: {subcmd} takes no options', error=True)
+        if subcmd == 'leave':
+            if state.leave_pm_link(session_id):
+                return _shell_message('[gate-pm] left the PM link')
+            return _shell_message('[gate-pm] this session has no PM link')
+        return _shell_message(_pm_status(state, session_id))
+    if subcmd != 'join':
+        return _shell_message(f'[gate-pm] Error: unknown subcommand "{subcmd}"', error=True)
+    return _shell_message(*_pm_join(options, session_id, state, tool_use_id))
+
+
+def _pm_status(state: State, session_id: str) -> str:
+    link = state.get_active_pm_link(session_id)
+    lines = []
+    if link is None:
+        lines.append('[gate-pm] This session has no PM link.')
+    else:
+        lines.append(
+            f'[gate-pm] PM: {link.pm_name} (session {link.pm_session_id}), via {link.via}, '
+            f'since {link.joined_at}'
+        )
+    if state.is_active_pm(session_id):
+        lines.append('[gate-pm] Other sessions are linked to this session as their PM.')
+    return '\n'.join(lines)
+
+
+def _pm_join(options: dict, session_id: str, state: State, tool_use_id: Optional[str]):
+    """(message, error) for gate-pm join; holds the link write until PostToolUse on success."""
+    def reject(text: str):
+        return f'[gate-pm] Rejected: {text}', True
+
+    def error(text: str):
+        return f'[gate-pm] Error: {text}', True
+
+    invite = '--pm-prompt-id' in options
+    offer = '--pm-name' in options
+    if '--prompt-id' not in options:
+        return error('--prompt-id is required (the prompt of this session that grounds the join)')
+    if invite == offer:
+        return error('give either --pm-prompt-id (invitation) or --pm-name (offer)')
+    if '--affirm' in options and not invite:
+        return error('--affirm is only for an invitation')
+    try:
+        sv_prompt_id = int(options['--prompt-id'])
+        pm_prompt_id = int(options['--pm-prompt-id']) if invite else None
+    except ValueError:
+        return error('--prompt-id and --pm-prompt-id must be integers')
+
+    recent = [p.id for p in state.get_recent_prompts(session_id, _INSTRUCTION_PROMPT_DISTANCE)]
+    sv_prompt = state.get_user_prompt(sv_prompt_id, session_id)
+    if sv_prompt is None or sv_prompt_id not in recent:
+        return reject(
+            f'prompt_id {sv_prompt_id} is not one of the last {_INSTRUCTION_PROMPT_DISTANCE} '
+            'prompts of this session.'
+        )
+    own = entry_for_session(session_id)
+    if own is None:
+        return reject('this session was not found in the session registry.')
+
+    if invite:
+        sender = cross_session_sender(sv_prompt.prompt)
+        if sender is None:
+            return reject('the cited prompt is not a message from another session.')
+        socket_path, pid, from_name = sender
+        pm_entry = entry_for_pid(pid)
+        if (
+            pm_entry is None
+            or os.path.normpath(pm_entry['messagingSocketPath']) != os.path.normpath(socket_path)
+            or not from_name or pm_entry['name'] != from_name
+        ):
+            return reject('the sender of the cited message was not found in the session registry.')
+        pm_name = pm_entry['name']
+        cited_id = pm_prompt_id
+    else:
+        if cross_session_sender(sv_prompt.prompt) is not None or not _user_text(sv_prompt):
+            return reject('the cited prompt must be text the user typed in this session.')
+        pm_name = options['--pm-name']
+        named = entries_named(pm_name)
+        if len(named) != 1:
+            return reject(f'{len(named)} live sessions are named "{pm_name}"; exactly one is needed.')
+        pm_entry = named[0]
+        cited_id = sv_prompt_id
+    pm_session_id = pm_entry['sessionId']
+    if pm_session_id == session_id:
+        return reject('a session cannot be its own PM.')
+    if state.pm_join_cites(session_id, cited_id):
+        return reject(f'prompt_id {cited_id} has already been used to join a PM.')
+
+    if invite:
+        pm_prompt = state.get_user_prompt(pm_prompt_id, pm_session_id)
+        recent_pm = _recent_user_prompt_ids(state, pm_session_id, _INSTRUCTION_PROMPT_DISTANCE)
+        if pm_prompt is None or pm_prompt_id not in recent_pm:
+            return reject(
+                f'pm prompt_id {pm_prompt_id} is not one of the last '
+                f'{_INSTRUCTION_PROMPT_DISTANCE} prompts the user typed in the PM session.'
+            )
+        text = _user_text(pm_prompt)
+        if '--affirm' in options:
+            policy = _optional_policy()
+            affirm_keywords = policy['affirm_keywords'] if policy else []
+            if not affirm_keywords:
+                return reject('--affirm is unavailable because affirm_keywords is empty.')
+            quote = options['--affirm']
+            if not (
+                _mentions_any(text, affirm_keywords)
+                and _names_role_and(quote, own['name'])
+                and _output_quotes(state, pm_session_id, pm_prompt, quote)
+            ):
+                return reject('the PM prompt does not ground the invitation.')
+        elif not _names_role_and(text, own['name']):
+            return reject('the PM prompt does not ground the invitation.')
+    elif not _names_role_and(_user_text(sv_prompt), pm_name):
+        return reject('the cited prompt does not name the PM and a role.')
+
+    if not tool_use_id:
+        return f'[gate-pm] {_NO_TOOL_USE_ID}', True
+    state.add_pending(
+        session_id, tool_use_id, 'pm_join', pm_name,
+        {
+            'pm_session_id': pm_session_id, 'pm_name': pm_name, 'via': 'invite' if invite else 'offer',
+            'sv_prompt_id': sv_prompt_id, 'pm_prompt_id': pm_prompt_id,
+        },
+    )
+    return f'[gate-pm] join accepted (PM: {pm_name}). It takes effect after this command runs.', False
+
+
+def _names_role_and(text: str, name: str) -> bool:
+    """True if text mentions a role word without negating it and mentions name."""
+    return _authorizes(text, {'match_keywords': _PM_ROLE_WORDS}) and _mentions_any(text, [name])
 
 
 def _handle_gate_toggle(
@@ -504,7 +779,7 @@ def _verify_toggle_off(
             f'[gate-toggle] Rejected: prompt_id {prompt_id} is not one of the last '
             f'{_INSTRUCTION_PROMPT_DISTANCE} user prompts.'
         )
-    text = authored_text(user_prompt.prompt)
+    text = _user_text(user_prompt)
     if not (
         _authorizes(text, {'match_keywords': _TOGGLE_OFF_KEYWORDS})
         and _mentions_any(text, [gate_name] + _GATE_WORDS)
@@ -682,7 +957,7 @@ def _policy_write_rejection(
     """Reason to block a write to policy.json, or None when the user asked for apply-config."""
     asked = False
     for prompt in state.get_recent_prompts(session_id, _INSTRUCTION_PROMPT_DISTANCE):
-        text = authored_text(prompt.prompt)
+        text = _user_text(prompt)
         if _mentions_any(text, _APPLY_CONFIG_KEYWORDS):
             asked = _authorizes(text, {'match_keywords': _APPLY_CONFIG_KEYWORDS})
             break
@@ -708,10 +983,18 @@ def _policy_write_rejection(
 
 def _expire_stale_prompt_acks(state: State, session_id: str, item: str, cfg: dict) -> None:
     """Mark unconsumed acks whose prompt fell out of max_prompt_distance as used."""
-    recent = state.get_recent_prompts(session_id, cfg['max_prompt_distance'])
-    state.expire_prompt_acks_before(
-        session_id, item, min(p.id for p in recent) if recent else None
-    )
+    distance = cfg['max_prompt_distance']
+    own = _own_recent_prompt_ids(state, session_id, distance)
+    state.expire_prompt_acks_before(session_id, item, session_id, min(own) if own else None)
+    allowed = [session_id]
+    link = state.get_active_pm_link(session_id)
+    if link is not None:
+        relayed = _recent_user_prompt_ids(state, link.pm_session_id, distance)
+        state.expire_prompt_acks_before(
+            session_id, item, link.pm_session_id, min(relayed) if relayed else None
+        )
+        allowed.append(link.pm_session_id)
+    state.expire_prompt_acks_citing_other(session_id, item, allowed)
 
 
 def _check_ack(
@@ -745,13 +1028,14 @@ def _find_auto_authorization(
     if pass_prompt_id is None:
         return None
     for prompt in state.get_recent_prompts(session_id, cfg['max_prompt_distance']):
-        text = authored_text(prompt.prompt)
+        text = _user_text(prompt)
         if not _mentions_any(text, cfg['match_keywords']):
             continue
         if (
             not _authorizes(text, cfg)
             or state.has_ack_for_prompt(session_id, item, prompt.id)
             or pass_prompt_id < prompt.id
+            or state.was_pm_since(session_id, prompt.created_at)
         ):
             return None
         return prompt.id
@@ -818,7 +1102,10 @@ def _evaluate_gates(
             if still_missing:
                 # Record deny for deny-first enforcement
                 state.record_deny(session_id, gate_name)
-                return _deny_output(_build_deny_reason(gate_name, still_missing, ack_items_cfg))
+                return _deny_output(_build_deny_reason(
+                    gate_name, still_missing, ack_items_cfg,
+                    _pm_section(state, session_id, still_missing, ack_items_cfg),
+                ))
 
             passing_gates.append((gate_name, require, granted))
 
@@ -850,10 +1137,16 @@ def _evaluate_gates(
                 ]
                 if lacking:
                     state.record_deny(session_id, gate_name)
-                    return _deny_output(_build_deny_reason(gate_name, lacking, ack_items_cfg))
+                    return _deny_output(_build_deny_reason(
+                        gate_name, lacking, ack_items_cfg,
+                        _pm_section(state, session_id, lacking, ack_items_cfg),
+                    ))
             gate_name, require, _ = passing_gates[0]
             state.record_deny(session_id, gate_name)
-            return _deny_output(_build_deny_reason(gate_name, require, ack_items_cfg))
+            return _deny_output(_build_deny_reason(
+                gate_name, require, ack_items_cfg,
+                _pm_section(state, session_id, require, ack_items_cfg),
+            ))
 
         for gate_name, _, granted in passing_gates:
             for item, prompt_id, _ in granted:
@@ -913,7 +1206,7 @@ def _decide(ctx: dict) -> Optional[dict]:
     # --- 1. gate-ack / gate-toggle command interception (handled internally) ---
     if tool_name == 'Bash' and isinstance(tool_input.get('command'), str):
         head = _first_word(tool_input['command'])
-        if head in ('gate-ack', 'gate-toggle'):
+        if head in ('gate-ack', 'gate-toggle', 'gate-pm'):
             return _handle_gate_command_call(tool_input, head, session_id, tool_use_id)
 
     # --- 2. policy.json protection ---

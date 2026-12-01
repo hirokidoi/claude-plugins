@@ -80,6 +80,34 @@ class TestRecording(HookTestCase):
         ).fetchone()
         self.assertIsNotNone(row[0])
 
+    def test_prompt_id_and_transcript_path_of_the_hook_input_are_kept(self):
+        run_hook(PROMPT_STORE, {
+            'session_id': SESSION, 'prompt': 'push して', 'prompt_id': 'uuid-1',
+            'transcript_path': '/records/a.jsonl',
+        }, self.data_dir)
+        (pid, _), = self.prompts()
+        prompt = self.state.get_user_prompt(pid, SESSION)
+        self.assertEqual(prompt.prompt_uuid, 'uuid-1')
+        self.assertFalse(prompt.launch_arg)
+        self.assertEqual(self.state.get_transcript_path(SESSION), '/records/a.jsonl')
+
+    def test_missing_or_non_text_values_are_left_unrecorded(self):
+        run_hook(PROMPT_STORE, {
+            'session_id': SESSION, 'prompt': 'a', 'prompt_id': 5, 'transcript_path': ['x'],
+        }, self.data_dir)
+        (pid, _), = self.prompts()
+        self.assertIsNone(self.state.get_user_prompt(pid, SESSION).prompt_uuid)
+        self.assertIsNone(self.state.get_transcript_path(SESSION))
+
+    def test_an_unreadable_session_registry_does_not_stop_the_prompt(self):
+        sessions = os.path.join(self.config_dir, 'sessions')
+        os.makedirs(sessions)
+        with open(os.path.join(sessions, '1.json'), 'w') as f:
+            f.write('{broken')
+        result = self.store('hello')
+        self.assertIn('prompt_id=', result.context)
+        self.assertEqual(len(self.prompts()), 1)
+
     def test_database_failure_does_not_stop_the_prompt(self):
         self.state.close()
         for suffix in ('', '-wal', '-shm'):
