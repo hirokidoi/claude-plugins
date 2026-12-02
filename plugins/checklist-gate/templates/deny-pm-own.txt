@@ -1,2 +1,1 @@
-Other sessions are linked to this session as their PM, so this operation is not auto-authorized here.
-Cite a prompt of this session with --prompt-id only when the user's approval was for the work of this session.
+Other sessions are linked to this session as their PM, so nothing is auto-authorized here. Cite this session's prompt with --prompt-id only when the approval was for this session's own work.

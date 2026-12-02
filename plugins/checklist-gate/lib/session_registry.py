@@ -1,4 +1,4 @@
-"""Read the session files Claude Code keeps in its config directory (sessions/<PID>.json)."""
+"""Read the session files Claude Code keeps in its config directory."""
 
 import json
 import os

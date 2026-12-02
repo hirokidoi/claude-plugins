@@ -1,3 +1,3 @@
-This session is linked to the PM session "{pm_name}". If the user granted this operation in the PM session, cite that prompt instead of one from this session:
-  gate-ack <item> --pm-prompt-id <id> --reason "<justification>"
-Use the prompt_id that came with the PM's instruction. For an affirmative reply (e.g. OK, yes) to a question the PM asked, add --affirm "<the question the PM asked>". Do NOT guess or fabricate a prompt_id.
+This session is linked to the PM session "{pm_name}". If the user approved this operation in the PM session, cite that prompt instead (the prompt_id that came with the PM's instruction; never guess it):
+  gate-ack <item> --pm-prompt-id <N> --reason "<justification>"
+For an affirmative reply to the PM's question, add --affirm "<the PM's question>".

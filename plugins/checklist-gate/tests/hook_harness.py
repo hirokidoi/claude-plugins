@@ -13,6 +13,7 @@ PLUGIN_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(PLUGIN_DIR, 'lib'))
 sys.path.insert(0, os.path.join(PLUGIN_DIR, 'scripts'))
 
+from session_registry import config_dir
 from state import State, _RETENTION_DAYS
 
 SCRIPTS_DIR = os.path.join(PLUGIN_DIR, 'scripts')
@@ -22,9 +23,7 @@ PROMPT_STORE = os.path.join(SCRIPTS_DIR, 'prompt_store.py')
 SESSION_INIT = os.path.join(SCRIPTS_DIR, 'session_init.py')
 VALIDATE_POLICY = os.path.join(SCRIPTS_DIR, 'validate_policy.py')
 POLICY_EXAMPLE = os.path.join(PLUGIN_DIR, 'config', 'policy.json.example')
-USER_POLICY = os.path.expanduser(
-    '~/.claude_config/plugins/data/checklist-gate-doi/policy.json'
-)
+USER_POLICY = os.path.join(config_dir(), 'plugins', 'data', 'checklist-gate-doi', 'policy.json')
 HOOK_TIMEOUT_SECONDS = 30
 SESSION = 'sess-1'
 DB_NAME = 'checklist-gate.sqlite'

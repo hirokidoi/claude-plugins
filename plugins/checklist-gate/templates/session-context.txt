@@ -4,36 +4,16 @@
 
 {reset_notice}
 
-This plugin enforces explicit ack declarations before specific operations (git push, git commit, etc).
-When blocked, follow the deny reason and run `gate-ack <item> --reason "<concrete justification>"` via Bash before retrying.
-The hook intercepts this command internally — no external binary is needed.
-
-IMPORTANT rules for gate-ack:
-- Order MUST be: attempt operation → receive gate deny → run gate-ack → retry operation. Pre-emptive ack (before being blocked) is invalid and will not work.
-- `gate-ack` is NOT a bash command. Do NOT chain it with `&&`. Always invoke it as a standalone Bash call.
-- The reason MUST be factual. Only write what actually exists in the conversation. Do NOT write inferences, guesses, or phrases like "I judged that...". Fabricating a reason to bypass the gate is a critical violation that warrants immediate termination.
-
-The reason must meet the minimum length defined per ack item and specifically articulate your justification. Examples (Japanese is fine):
+Gated operations (git commit, git push, etc.) need ack declarations. When an operation is denied, run the gate-ack the deny message shows, then retry.
+- Ack only after a deny. An ack made before the deny is rejected.
+- Run `gate-ack` as its own Bash call (the hook handles it; it is not a real command). Do not chain it with `&&`.
+- The reason states only facts from this conversation, with at least the item's minimum length (Japanese is fine). No guesses or "I judged that". Fabricating a reason to pass a gate is a critical violation.
   gate-ack docs_checked --reason "README.md と DEVELOPMENT.md を Read で確認済み"
+- user-prompt-match items also need `--prompt-id <N>`: the N from a `[checklist-gate: prompt_id=N]` notice whose prompt explicitly asks for that operation. The hook checks its keywords. Never guess N, and do not treat unrelated approval as a request. For an affirmative reply (OK, yes) to your question, add `--affirm "<your question>"`.
+- PM mode: run `gate-pm join` when another session's PM names this session as its SV, or the user tells it to join a PM. Then cite the user's approval in the PM session with `--pm-prompt-id <N>`. `gate-pm status` shows the link; `gate-pm leave` removes it.
+- `gate-ack --help-gates` lists gates and items. `gate-toggle off <name> --prompt-id <N>` is accepted only when the cited prompt asks to turn it off (an "off" / "外して" word with the gate name or "gate" / "ゲート"); never on your own judgement. `gate-toggle on <name>` turns it back on.
 
-For user-prompt-match ack items, you MUST specify --prompt-id:
-  gate-ack <item> --prompt-id 42 --reason "ユーザー発話『<依頼の文言>』を直接受信"
-The prompt_id is notified via [checklist-gate: prompt_id=NN] after each user prompt.
-The hook mechanically verifies that the referenced prompt contains the item's required keywords — do NOT guess or fabricate a prompt_id.
-A user-prompt-match ack is valid only when the user has explicitly asked for the operation the item guards. Interpreting unrelated approval as authorization is fabrication.
-If the user prompt is an affirmative response (e.g. OK, yes) to an AI question, use --affirm with a quote of the AI question:
-  gate-ack <item> --prompt-id 42 --affirm "<AI question quote>" --reason "<justification>"
-
-When another session's PM names this session as its SV, or the user says to join a PM, use `gate-pm join`. After joining, cite the user's approval given in the PM session with `gate-ack <item> --pm-prompt-id <id>`.
-Show the link with `gate-pm status`, and leave it with `gate-pm leave`.
-
-Details of available gates and ack items: `gate-ack --help-gates`
-Temporarily toggle a gate on/off: `gate-toggle on <name>` / `gate-toggle off <name> --prompt-id <id>`
-Turning a gate off is accepted only when the cited user prompt asks for it (a word such as "off" / "外して" together with the gate name or the word "gate" / "ゲート"). Never turn a gate off on your own judgement.
-
-[checklist-gate data paths]
-  policy-source.md: {plugin_data_dir}/policy-source.md
-  policy.json: {plugin_data_dir}/policy.json
-These are the user-editable config files. Skills (edit-config, apply-config) should read/write these paths.
-policy.json may be written only by apply-config at the user's request; the hook blocks any other write to it.
-Validate a policy file before writing it: python3 "{plugin_root}/scripts/validate_policy.py" <path|->
+Config (user-editable; read and write them through the edit-config / apply-config skills):
+  {plugin_data_dir}/policy-source.md
+  {plugin_data_dir}/policy.json (written only by apply-config at the user's request; the hook blocks other writes)
+Validate a policy before writing it: python3 "{plugin_root}/scripts/validate_policy.py" <path|->

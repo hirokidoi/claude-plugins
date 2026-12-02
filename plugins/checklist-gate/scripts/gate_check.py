@@ -157,7 +157,7 @@ def _build_deny_reason(
         if cfg['type'] == 'user-prompt-match':
             has_prompt_match = True
             ack_commands_lines.append(
-                f'  {ack_bin} {item} --prompt-id <id> --reason "<concrete justification>"'
+                f'  {ack_bin} {item} --prompt-id <N> --reason "<concrete justification>"'
             )
         else:
             ack_commands_lines.append(
@@ -420,7 +420,7 @@ def _squash(text: str) -> str:
 
 
 def _trusted_transcript_path(recorded: str, session_id: str) -> Optional[str]:
-    """The recorded conversation path when it is <config dir>/projects/**/<session_id>.jsonl."""
+    """The recorded conversation path when it is the session's own record in the config directory."""
     projects = os.path.realpath(os.path.join(config_dir(), 'projects'))
     real = os.path.realpath(recorded)
     if os.path.basename(real) != f'{session_id}.jsonl' or not real.startswith(projects + os.sep):
@@ -762,7 +762,7 @@ def _verify_toggle_off(
     state: State, session_id: str, gate_name: str, prompt_id_str: Optional[str]
 ) -> Optional[str]:
     """Return a rejection message unless a recent user prompt asks to turn the gate off."""
-    usage = f'gate-toggle off {gate_name} --prompt-id <id>'
+    usage = f'gate-toggle off {gate_name} --prompt-id <N>'
     if prompt_id_str is None:
         return (
             f'[gate-toggle] Rejected: turning a gate off requires the user\'s instruction. '

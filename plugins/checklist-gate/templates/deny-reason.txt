@@ -1,15 +1,15 @@
 [checklist-gate: {gate_name} denied]
 
-This operation requires the following ack(s) to be declared first:
+Required ack(s):
 {require_list}
 
-To proceed, run:
+Run each as its own Bash call, then retry:
 {ack_commands}
 {ack_hint}
 
 {exit_section}
 
-If you cannot articulate a concrete justification, do NOT ack — instead, ask the user for clarification or stop the operation.
+If you cannot state a factual justification, do not ack. Ask the user or stop.
 
 {prompt_match_section}
 
