@@ -264,6 +264,11 @@ class TestAffirmedInvitation(_JoinCase):
         n = self.answer([human_row('p0'), assistant_row(f'割り当て表:\n{ASK}'), human_row('u-ok')])
         self.assertIn('accepted', self.join_with(n))
 
+    def test_a_question_that_assigns_the_sv_and_then_mentions_the_invitation_grounds_the_join(self):
+        ask = f'{SV_NAME} を上の表のとおり SV に割り当てて、PM 体制の招待を送ってよいですか？'
+        n = self.answer([human_row('p0'), assistant_row(ask), human_row('u-ok')])
+        self.assertIn('accepted', self.join_with(n, ask))
+
     def test_the_quote_is_compared_without_spaces_and_case(self):
         n = self.answer([human_row('p0'), assistant_row(f'{SV_NAME.upper()} を  SV にして よいですか？'), human_row('u-ok')])
         self.assertIn('accepted', self.join_with(n, ASK))

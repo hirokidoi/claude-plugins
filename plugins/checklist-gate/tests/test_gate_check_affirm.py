@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from tests.hook_harness import example_policy, write_policy
 from confirm_run import _apply
-from gate_check import _handle_gate_ack
+from gate_check import _APPLY_CONFIG_KEYWORDS, _TOGGLE_OFF_KEYWORDS, _handle_gate_ack, _negated_mention
 from state import State
 
 
@@ -252,6 +252,138 @@ class TestAffirmEdgeCases(_AffirmTestBase):
             f'gate-ack user_authorized_push --prompt-id {second} '
             f'--reason "ユーザー発話『もう一回 push して』を受信（prompt_id={second}）"'
         ))
+
+
+# ---- Keyword matching ----
+
+_PUSH = ['push', 'プッシュ']
+_ROLE = ['SV', 'PM']
+_TOGGLE_OFF = _TOGGLE_OFF_KEYWORDS
+_APPLY = _APPLY_CONFIG_KEYWORDS
+
+
+class TestNegatedMention(unittest.TestCase):
+
+    def _check(self, cases, expected: bool) -> None:
+        for text, keywords in cases:
+            with self.subTest(text=text):
+                self.assertIs(_negated_mention(text, keywords), expected)
+
+    def test_clear_negations_are_negated(self) -> None:
+        self._check([
+            ('commit して、push しないで', _PUSH),
+            ('commitだけ。pushは待って', _PUSH),
+            ('push は不要', _PUSH),
+            ('pushせずにcommitだけ', _PUSH),
+            ("commit but don't push", _PUSH),
+            ('do not push yet', _PUSH),
+            ('push しなくていいよ', _PUSH),
+            ('push は控えて', _PUSH),
+            ('no need to push', _PUSH),
+            ('push is not needed', _PUSH),
+            ('やっぱり push はやめて', _PUSH),
+            ('やっぱり push はまだ', _PUSH),
+            ('push はしないで', _PUSH),
+            ('push は、まだ', _PUSH),
+            ('push は後で', _PUSH),
+            ('push は後でいい', _PUSH),
+            ('push は待て', _PUSH),
+            ('push は保留で', _PUSH),
+            ('app は SV にしないで', _ROLE),
+            ('app is not an SV', _ROLE),
+            ('app の SV は不要', _ROLE),
+            ('push はお待ちください', _PUSH),
+            ('push は待機で', _PUSH),
+            ('push はちょっと待って', _PUSH),
+            ('push はもう少し待って', _PUSH),
+            ('push は もう少し待って', _PUSH),
+            ('push はもうちょい待って', _PUSH),
+            ('push はまた後で', _PUSH),
+            ('push は会議の後で', _PUSH),
+            ('push について、まだ', _PUSH),
+            ('push に関して、やめて', _PUSH),
+            ('push について、不要です', _PUSH),
+            ('push は？まだしないで', _PUSH),
+            ('push？いや、まだ', _PUSH),
+            ('push? no', _PUSH),
+            ('push? not yet', _PUSH),
+            ('push。いや待って', _PUSH),
+            ('push は\nやめて', _PUSH),
+            ('No. push it', _PUSH),
+            ('ゲートを外して、まだ', _TOGGLE_OFF),
+            ('ゲートを外して、いや待って', _TOGGLE_OFF),
+            ('ゲートは off にしないで', _TOGGLE_OFF),
+            ('gate off? no', _TOGGLE_OFF),
+            ('gate は off で、まだ', _TOGGLE_OFF),
+            ('設定は変えないで', _APPLY),
+            ("don'tプッシュ", _PUSH),
+            ("push? 'no'", _PUSH),
+            ('noプッシュ', _PUSH),
+            ('neverプッシュ', _PUSH),
+            ('プッシュnot needed', _PUSH),
+            ('プッシュno', _PUSH),
+            ('notオフ', _TOGGLE_OFF),
+            ("don't設定を反映", _APPLY),
+            ('設定を反映して、不要なら戻して', _APPLY),
+        ], True)
+
+    def test_listed_negation_phrasings_are_negated(self) -> None:
+        self._check([
+            ('push は禁止', _PUSH),
+            ('push はダメ', _PUSH),
+            ('push NG で', _PUSH),
+            ('push はなしで', _PUSH),
+            ('push は見送って', _PUSH),
+            ('push はやらない', _PUSH),
+            ('push しません', _PUSH),
+            ('push するなよ', _PUSH),
+            ('commit but don’t push', _PUSH),
+            ('dont push', _PUSH),
+            ("won't push today", _PUSH),
+            ('commit without push', _PUSH),
+            ('hold off on push', _PUSH),
+            ('push は後回し', _PUSH),
+            ('push は中止', _PUSH),
+        ], True)
+
+    def test_affirmative_requests_with_a_later_word_are_not_negated(self) -> None:
+        self._check([
+            ('pm-b-2b を上の表のとおり SV に割り当てて、PM 体制の招待を送ってよいですか？', _ROLE),
+            ('SV にして、招待を送ってよいですか', _ROLE),
+            ('push して、後で報告して', _PUSH),
+            ('push した後で報告して', _PUSH),
+            ('push の後で報告して', _PUSH),
+            ('push して、まだ残っていれば教えて', _PUSH),
+            ('push して、不要なブランチも消して', _PUSH),
+            ('push して。まだ作業は続く', _PUSH),
+            ('push して。no rush', _PUSH),
+            ('push して期待どおりか確認', _PUSH),
+        ], False)
+
+    def test_approvals_and_conditionals_are_not_negated(self) -> None:
+        self._check([
+            ('pm-b-2b を上の表のとおり SV に割り当ててよいですか？', _ROLE),
+            ('PM 体制で進めて', _ROLE),
+            ('push するなら master に', _PUSH),
+            ('push NGINX の設定も', _PUSH),
+            ('push してもかまいません', _PUSH),
+            ('push をまとめて', _PUSH),
+            ('push しておいて。他はしないで', _PUSH),
+            ('git_push_gate は外さないで', _TOGGLE_OFF),
+            ('push して問題なし', _PUSH),
+            ('push で問題なしです', _PUSH),
+            ('push して異論なし', _PUSH),
+            ('push to avoid conflicts', _PUSH),
+            ('push it without waiting', _PUSH),
+            ('go ahead and push without review', _PUSH),
+            ('push しませんか', _PUSH),
+            ('push してダメなら戻して', _PUSH),
+            ('設定を反映して', _APPLY),
+            ('ゲートを無効にして', _TOGGLE_OFF),
+            ('push はやってもダメなら戻す', _PUSH),
+            ('push を今日しませんか', _PUSH),
+            ('push の設定は NGINX', _PUSH),
+        ], False)
 
 
 if __name__ == '__main__':

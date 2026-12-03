@@ -65,23 +65,65 @@ def _mentions_any(text: str, keywords: list) -> bool:
     return any(True for _ in _keyword_matches(text, keywords))
 
 
-_NEGATION_JA = (
-    'しない', 'しなく', 'ないで', 'せず', '待', '不要', 'いらない', 'やめ', 'まだ', '後で', '保留', '控え',
-)
 _NEGATION_JA_WINDOW = 8
-_NEGATION_EN = re.compile(r"\b(don't|not|no|never)\b", re.IGNORECASE)
 _NEGATION_EN_WINDOW = 12
+# 'ません' alone, 'とめて' and bare 'ない' are left out: they hit polite approvals and 'まとめて'.
+_NEGATION_JA = re.compile('|'.join([
+    'しない', 'しなく', 'ないで', 'せず', '不要', 'いらない', 'やめ', 'まだ', '保留', '控え',
+    '待っ', '待て', '待ち', '待機', '後で', '後回し',
+    '禁止', 'ダメ(?!なら)', 'だめ(?!なら)', '駄目(?!なら)', 'NG(?![A-Za-z])', '不可',
+    '(?<!問題)(?<!異論)(?<!異存)(?<!文句)なし', '(?<!問題)(?<!異論)(?<!異存)(?<!文句)無し',
+    '中止', '見送', '止めて', 'やらない', '行わない', 'しません(?!か)', 'するな(?!ら)', '延期',
+]))
+# Word edges are ASCII-only so a Japanese keyword next to an English word still leaves a boundary.
+_NEGATION_EN_EDGE_L = r'(?<![A-Za-z0-9_])'
+_NEGATION_EN_EDGE_R = r'(?![A-Za-z0-9_])'
+_NEGATION_EN_AROUND = re.compile(
+    _NEGATION_EN_EDGE_L
+    + r"(?:don['’]?t|do not|not|no|never|won['’]t|shouldn['’]t|hold off)"
+    + _NEGATION_EN_EDGE_R,
+    re.IGNORECASE,
+)
+# 'skip' and 'stop' are left out: they often sit near the keyword without stopping it.
+_NEGATION_EN_BEFORE = re.compile(
+    _NEGATION_EN_EDGE_L + r'(?:without|avoid)' + _NEGATION_EN_EDGE_R, re.IGNORECASE
+)
+_NEGATION_JA_AFFIRMED = re.compile(r'\s*[をは]?\s*(?:して|しておいて|しといて)[、,。．]')
+_NEGATION_JA_DONE_THEN = re.compile(r'\s*(?:の|した)後で')
+
+
+def _matches_from(pattern, text: str, lo: int, hi: int):
+    """Matches of pattern against the whole text that start in [lo, hi)."""
+    for pos in range(lo, min(hi, len(text))):
+        m = pattern.match(text, pos)
+        if m:
+            yield m
+
+
+def _starts_within(pattern, text: str, lo: int, hi: int) -> bool:
+    return any(True for _ in _matches_from(pattern, text, lo, hi))
 
 
 def _negated_mention(text: str, keywords: list) -> bool:
     """True if any mention of a keyword is negated ('push しないで', "don't push", 'push is not needed')."""
     for m in _keyword_matches(text, keywords):
-        after_ja = text[m.end():m.end() + _NEGATION_JA_WINDOW]
-        around_en = (
-            text[max(0, m.start() - _NEGATION_EN_WINDOW):m.start()]
-            + ' ' + text[m.end():m.end() + _NEGATION_EN_WINDOW]
-        )
-        if any(word in after_ja for word in _NEGATION_JA) or _NEGATION_EN.search(around_en):
+        before_lo = max(0, m.start() - _NEGATION_EN_WINDOW)
+        if any(
+            n.end() <= m.start()
+            for pat in (_NEGATION_EN_AROUND, _NEGATION_EN_BEFORE)
+            for n in _matches_from(pat, text, before_lo, m.start())
+        ):
+            return True
+        if _NEGATION_JA_AFFIRMED.match(text, m.end()):
+            continue
+        ja_lo = m.end()
+        done_then = _NEGATION_JA_DONE_THEN.match(text, ja_lo)
+        if done_then:
+            ja_lo = done_then.end()
+        if (
+            _starts_within(_NEGATION_JA, text, ja_lo, m.end() + _NEGATION_JA_WINDOW)
+            or _starts_within(_NEGATION_EN_AROUND, text, m.end(), m.end() + _NEGATION_EN_WINDOW)
+        ):
             return True
     return False
 
